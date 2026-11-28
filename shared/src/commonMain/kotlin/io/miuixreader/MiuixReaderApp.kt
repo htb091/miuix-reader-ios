@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,6 +48,8 @@ import io.miuixreader.model.LegadoBookProgress
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.ImportedBookFile
 import io.miuixreader.platform.PlatformBridge
+import io.miuixreader.ui.icons.MiuixReaderIcons
+import io.miuixreader.ui.miuix.CapsuleNavItem
 import io.miuixreader.ui.miuix.HyperOsMotion
 import io.miuixreader.ui.miuix.MiuixFloatingCapsuleBottomBar
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
@@ -57,8 +60,10 @@ import io.miuixreader.ui.screens.StatsScreen
 import io.miuixreader.ui.screens.TxtReaderScreen
 import io.miuixreader.ui.theme.MiuixReaderTheme
 import io.miuixreader.ui.theme.ReaderSettings
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
@@ -67,6 +72,14 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val PREF_KEY_SETTINGS = "miuix_reader_settings_v2"
 private const val PREF_KEY_PROGRESS_MAP = "miuix_reader_progress_map_v1"
+private const val PREF_KEY_BOOK_FLAGS = "miuix_reader_book_flags_v1"
+private const val PREF_KEY_DELETED_IDS = "miuix_reader_deleted_ids_v1"
+
+@Serializable
+private data class BookUserFlags(
+    val isPinned: Boolean = false,
+    val isFavorite: Boolean = false,
+)
 
 private val AppJson = Json {
     ignoreUnknownKeys = true
@@ -89,9 +102,7 @@ private fun loadPersistedSettings(): ReaderSettings {
 }
 
 private fun savePersistedSettings(settings: ReaderSettings) {
-    runCatching {
-        PlatformBridge.saveString(PREF_KEY_SETTINGS, AppJson.encodeToString(settings))
-    }
+    runCatching { PlatformBridge.saveString(PREF_KEY_SETTINGS, AppJson.encodeToString(settings)) }
 }
 
 private fun loadPersistedProgressMap(): Map<String, LegadoBookProgress> {
@@ -101,28 +112,55 @@ private fun loadPersistedProgressMap(): Map<String, LegadoBookProgress> {
 }
 
 private fun savePersistedProgressMap(map: Map<String, LegadoBookProgress>) {
-    runCatching {
-        PlatformBridge.saveString(PREF_KEY_PROGRESS_MAP, AppJson.encodeToString(map))
-    }
+    runCatching { PlatformBridge.saveString(PREF_KEY_PROGRESS_MAP, AppJson.encodeToString(map)) }
+}
+
+private fun loadBookFlags(): Map<String, BookUserFlags> {
+    val raw = PlatformBridge.loadString(PREF_KEY_BOOK_FLAGS) ?: return emptyMap()
+    return runCatching { AppJson.decodeFromString<Map<String, BookUserFlags>>(raw) }
+        .getOrDefault(emptyMap())
+}
+
+private fun saveBookFlags(map: Map<String, BookUserFlags>) {
+    runCatching { PlatformBridge.saveString(PREF_KEY_BOOK_FLAGS, AppJson.encodeToString(map)) }
+}
+
+private fun loadDeletedIds(): Set<String> {
+    val raw = PlatformBridge.loadString(PREF_KEY_DELETED_IDS) ?: return emptySet()
+    return runCatching { AppJson.decodeFromString<Set<String>>(raw) }
+        .getOrDefault(emptySet())
+}
+
+private fun saveDeletedIds(ids: Set<String>) {
+    runCatching { PlatformBridge.saveString(PREF_KEY_DELETED_IDS, AppJson.encodeToString(ids)) }
 }
 
 @Composable
 fun MiuixReaderApp() {
     var settings by remember { mutableStateOf(loadPersistedSettings()) }
     var progressMap by remember { mutableStateOf(loadPersistedProgressMap()) }
+    var bookFlags by remember { mutableStateOf(loadBookFlags()) }
+    var deletedIds by remember { mutableStateOf(loadDeletedIds()) }
 
-    fun applyProgress(book: LocalBook): LocalBook {
-        val saved = progressMap[book.id] ?: return book
+    fun hydrateBook(book: LocalBook): LocalBook {
+        val saved = progressMap[book.id]
+        val flags = bookFlags[book.id]
         return book.copy(
-            durChapterIndex = saved.durChapterIndex,
-            durChapterPos = saved.durChapterPos,
-            durChapterTitle = saved.durChapterTitle ?: book.durChapterTitle,
-            durChapterTime = saved.durChapterTime,
+            durChapterIndex = saved?.durChapterIndex ?: book.durChapterIndex,
+            durChapterPos = saved?.durChapterPos ?: book.durChapterPos,
+            durChapterTitle = saved?.durChapterTitle ?: book.durChapterTitle,
+            durChapterTime = saved?.durChapterTime ?: book.durChapterTime,
+            isPinned = flags?.isPinned ?: book.isPinned,
+            isFavorite = flags?.isFavorite ?: book.isFavorite,
         )
     }
 
     var books by remember {
-        mutableStateOf(SampleBooks.builtInSamples().map { applyProgress(it) })
+        mutableStateOf(
+            SampleBooks.builtInSamples()
+                .filter { it.id !in deletedIds }
+                .map { hydrateBook(it) },
+        )
     }
     var activeBookId by remember { mutableStateOf<String?>(null) }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -133,6 +171,29 @@ fun MiuixReaderApp() {
         savePersistedSettings(next)
     }
 
+    fun updateBookFlags(bookId: String, transform: (BookUserFlags) -> BookUserFlags) {
+        val updated = transform(bookFlags[bookId] ?: BookUserFlags())
+        val nextFlags = bookFlags + (bookId to updated)
+        bookFlags = nextFlags
+        saveBookFlags(nextFlags)
+        books = books.map { item ->
+            if (item.id == bookId) {
+                item.copy(isPinned = updated.isPinned, isFavorite = updated.isFavorite)
+            } else {
+                item
+            }
+        }
+    }
+
+    fun deleteBook(book: LocalBook) {
+        book.filePath?.let { PlatformBridge.deleteLocalFile(it) }
+        val nextDeleted = deletedIds + book.id
+        deletedIds = nextDeleted
+        saveDeletedIds(nextDeleted)
+        books = books.filterNot { it.id == book.id }
+        statusMessage = "已删除：${book.name}"
+    }
+
     fun mergeImportedFiles(files: List<ImportedBookFile>) {
         if (files.isEmpty()) return
         val existingPaths = books.mapNotNull { it.filePath }.toSet()
@@ -140,8 +201,14 @@ fun MiuixReaderApp() {
             .filter { it.filePath !in existingPaths }
             .mapIndexed { idx, file ->
                 val cleanTitle = file.fileName.substringBeforeLast('.')
+                val id = "local-${file.fileName}"
+                // Re-importing a previously deleted file restores it cleanly
+                if (id in deletedIds) {
+                    deletedIds = deletedIds - id
+                    saveDeletedIds(deletedIds)
+                }
                 val rawBook = LocalBook(
-                    id = "local-${file.fileName}",
+                    id = id,
                     name = cleanTitle,
                     author = "本地文件",
                     format = file.format,
@@ -149,7 +216,7 @@ fun MiuixReaderApp() {
                     coverTintHex = CoverPalettePool[(books.size + idx) % CoverPalettePool.size],
                     durChapterTime = PlatformBridge.currentTimeMillis(),
                 )
-                applyProgress(rawBook)
+                hydrateBook(rawBook)
             }
         if (additions.isNotEmpty()) {
             books = additions + books
@@ -177,10 +244,8 @@ fun MiuixReaderApp() {
                 PlatformBridge.updateStatusBarStyle(darkIcons = !isAppDark)
             }
         }
-        // Root Miuix Scaffold provides the global Overlay host for OverlayDropdownPreference & OverlayBottomSheet
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-        ) { _ ->
+
+        Scaffold(modifier = Modifier.fillMaxSize()) { _ ->
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
@@ -189,13 +254,11 @@ fun MiuixReaderApp() {
                 val isLandscape16x9 = maxWidth > maxHeight
                 val activeBook = books.firstOrNull { it.id == activeBookId }
 
-                // Nonlinear spatial transition between Bookshelf <-> Reader
                 AnimatedContent(
                     targetState = activeBook,
                     contentKey = { it?.id ?: "__HOME__" },
                     transitionSpec = {
                         if (targetState != null) {
-                            // Entering Reader: fast nonlinear zoom + fade from book cover
                             (fadeIn(tween(260, easing = HyperOsMotion.EaseOutQuint)) +
                                 scaleIn(
                                     initialScale = 0.94f,
@@ -206,7 +269,6 @@ fun MiuixReaderApp() {
                                         scaleOut(targetScale = 0.97f, animationSpec = tween(220)),
                                 )
                         } else {
-                            // Returning to Bookshelf: silky HyperOS pull-back
                             (fadeIn(tween(260, easing = HyperOsMotion.EaseOutQuint)) +
                                 scaleIn(
                                     initialScale = 0.97f,
@@ -257,11 +319,13 @@ fun MiuixReaderApp() {
                             onBack = { activeBookId = null },
                         )
                     } else {
-                        val navItems = listOf(
-                            "书架" to "书",
-                            "统计" to "记",
-                            "设置" to "设",
-                        )
+                        val navItems = remember {
+                            listOf(
+                                CapsuleNavItem("书架", MiuixReaderIcons.Bookshelf),
+                                CapsuleNavItem("统计", MiuixReaderIcons.Stats),
+                                CapsuleNavItem("设置", MiuixReaderIcons.Settings),
+                            )
+                        }
                         val sharedBackdrop = rememberLayerBackdrop()
 
                         val tabContent: @Composable (Modifier) -> Unit = { contentMod ->
@@ -269,9 +333,12 @@ fun MiuixReaderApp() {
                                 targetState = selectedTab,
                                 transitionSpec = {
                                     val dir = if (targetState > initialState) 1 else -1
-                                    (fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
-                                        slideInHorizontally(tween(260, easing = HyperOsMotion.EaseOutQuint)) { dir * it / 16 })
-                                        .togetherWith(fadeOut(tween(150)))
+                                    (fadeIn(tween(240, easing = HyperOsMotion.EaseOutQuint)) +
+                                        slideInHorizontally(tween(280, easing = HyperOsMotion.EaseOutQuint)) { dir * it / 8 })
+                                        .togetherWith(
+                                            fadeOut(tween(150)) +
+                                                slideOutHorizontally(tween(200)) { -dir * it / 12 },
+                                        )
                                 },
                                 label = "mainTabTransition",
                                 modifier = contentMod,
@@ -302,6 +369,22 @@ fun MiuixReaderApp() {
                                         onOpenBook = { book ->
                                             statusMessage = null
                                             activeBookId = book.id
+                                        },
+                                        onTogglePin = { book ->
+                                            updateBookFlags(book.id) { it.copy(isPinned = !it.isPinned) }
+                                            statusMessage = if (book.isPinned) "已取消置顶：${book.name}" else "已置顶：${book.name}"
+                                        },
+                                        onToggleFavorite = { book ->
+                                            updateBookFlags(book.id) { it.copy(isFavorite = !it.isFavorite) }
+                                            statusMessage = if (book.isFavorite) "已取消收藏：${book.name}" else "已加入收藏：${book.name}"
+                                        },
+                                        onSyncBookWebDav = { book ->
+                                            // Interface hook reserved for M4 dav4kmp <-> legado-with-MD3 WebDAV sync
+                                            val remoteFile = book.toLegadoProgress().remoteFileName()
+                                            statusMessage = "WebDAV 同步接口已就绪 ($remoteFile)，将在 M4 实装"
+                                        },
+                                        onDeleteBook = { book ->
+                                            deleteBook(book)
                                         },
                                     )
 
@@ -365,7 +448,7 @@ fun MiuixReaderApp() {
 
 @Composable
 private fun HyperOsGlassSideRail(
-    items: List<Pair<String, String>>,
+    items: List<CapsuleNavItem>,
     selectedIndex: Int,
     backdrop: LayerBackdrop?,
     blurEnabled: Boolean,
@@ -381,14 +464,19 @@ private fun HyperOsGlassSideRail(
             .miuixSoftGlowSurface(
                 backdrop = backdrop,
                 shape = RoundedCornerShape(22.dp),
-                blurRadius = 24f,
+                blurRadius = 18f,
                 blurEnabled = blurEnabled,
                 elevation = 10.dp,
             )
             .padding(horizontal = 6.dp, vertical = 10.dp),
     ) {
-        items.forEachIndexed { index, (label, glyph) ->
+        items.forEachIndexed { index, item ->
             val selected = index == selectedIndex
+            val tint = if (selected) {
+                MiuixTheme.colorScheme.primary
+            } else {
+                MiuixTheme.colorScheme.onSurfaceVariantSummary
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -398,29 +486,26 @@ private fun HyperOsGlassSideRail(
                         if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
                         else Color.Transparent,
                     )
-                    .clickable { onSelect(index) }
+                    .clickable {
+                        if (index != selectedIndex) {
+                            PlatformBridge.hapticLight()
+                            onSelect(index)
+                        }
+                    }
                     .padding(vertical = 10.dp),
             ) {
-                Text(
-                    text = glyph,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (selected) {
-                        MiuixTheme.colorScheme.primary
-                    } else {
-                        MiuixTheme.colorScheme.onSurfaceVariantSummary
-                    },
+                Icon(
+                    imageVector = item.icon,
+                    contentDescription = item.label,
+                    tint = tint,
+                    modifier = Modifier.size(20.dp),
                 )
-                Spacer(modifier = Modifier.height(2.dp))
+                Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    text = label,
+                    text = item.label,
                     fontSize = 11.sp,
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (selected) {
-                        MiuixTheme.colorScheme.primary
-                    } else {
-                        MiuixTheme.colorScheme.onSurfaceVariantSummary
-                    },
+                    color = tint,
                 )
             }
         }

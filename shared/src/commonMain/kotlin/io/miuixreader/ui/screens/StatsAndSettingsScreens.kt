@@ -325,7 +325,7 @@ fun SettingsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Miuix Reader · iOS 16 (v0.3.0 沉浸流畅版)",
+                        text = "Miuix Reader · iOS 16 (v0.4.0 完整体验版)",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MiuixTheme.colorScheme.onSurface,

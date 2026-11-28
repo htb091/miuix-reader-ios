@@ -22,6 +22,8 @@ import platform.Foundation.timeIntervalSince1970
 import platform.UIKit.UIApplication
 import platform.UIKit.UIDocumentPickerDelegateProtocol
 import platform.UIKit.UIDocumentPickerViewController
+import platform.UIKit.UIImpactFeedbackGenerator
+import platform.UIKit.UIImpactFeedbackStyle
 import platform.UIKit.UIViewController
 import platform.UIKit.UIWindow
 import platform.UIKit.UIWindowScene
@@ -120,6 +122,31 @@ actual object PlatformBridge {
     actual fun readTxtFile(filePath: String): String? {
         val data = NSData.dataWithContentsOfFile(filePath) ?: return null
         return decodeTextData(data)
+    }
+
+    actual fun deleteLocalFile(filePath: String): Boolean {
+        val fm = NSFileManager.defaultManager
+        return if (fm.fileExistsAtPath(filePath)) {
+            fm.removeItemAtPath(filePath, error = null)
+        } else {
+            false
+        }
+    }
+
+    actual fun hapticLight() {
+        dispatch_async(dispatch_get_main_queue()) {
+            val generator = UIImpactFeedbackGenerator(style = UIImpactFeedbackStyle.UIImpactFeedbackStyleLight)
+            generator.prepare()
+            generator.impactOccurred()
+        }
+    }
+
+    actual fun hapticMedium() {
+        dispatch_async(dispatch_get_main_queue()) {
+            val generator = UIImpactFeedbackGenerator(style = UIImpactFeedbackStyle.UIImpactFeedbackStyleMedium)
+            generator.prepare()
+            generator.impactOccurred()
+        }
     }
 
     actual fun importExternalUrl(urlString: String): ImportedBookFile? {

@@ -127,6 +127,8 @@ data class LocalBook(
     val durChapterTime: Long = 0L,
     val readTimeMillis: Long = 0L,
     val tocRuleId: Long = -1L,
+    val isPinned: Boolean = false,
+    val isFavorite: Boolean = false,
     val syncedFromWebDav: Boolean = false,
 ) {
     val progressPercent: Float

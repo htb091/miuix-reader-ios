@@ -84,6 +84,9 @@ data class ReaderSettings(
     val paragraphGapEnabled: Boolean = true,
     val firstLineIndent: Boolean = true,
     val boldText: Boolean = false,
+    val fontWeightIndex: Int = 1, // 0=细体(300), 1=常规(400), 2=中等(500), 3=粗体(700)
+    val titleCentered: Boolean = false,
+    val autoPageIntervalSec: Int = 8,
     val showHeaderFooter: Boolean = true,
     val warmGlowOverlayAlpha: Float = 0f,
     val palette: ReadingPalette = ReadingPalette.WARM_SEPIA,

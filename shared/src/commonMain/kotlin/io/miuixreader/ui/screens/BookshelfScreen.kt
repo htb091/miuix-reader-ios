@@ -1,9 +1,18 @@
+@file:OptIn(ExperimentalFoundationApi::class)
+
 package io.miuixreader.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +25,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
@@ -28,8 +38,10 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -46,18 +58,29 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.miuixreader.model.LocalBook
-import io.miuixreader.ui.miuix.MiuixAnchoredPopupMenu
+import io.miuixreader.platform.PlatformBridge
+import io.miuixreader.ui.icons.MiuixReaderIcons
+import io.miuixreader.ui.miuix.HyperOsMotion
 import io.miuixreader.ui.miuix.MiuixMorphingTopBar
+import io.miuixreader.ui.miuix.MiuixSegmentedTabs
 import io.miuixreader.ui.miuix.hyperOsPressScale
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.TabRow
+import top.yukonga.miuix.kmp.basic.DropdownImpl
+import top.yukonga.miuix.kmp.basic.DropdownItem
+import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.ListPopupColumn
+import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
+import top.yukonga.miuix.kmp.overlay.OverlayListPopup
+import top.yukonga.miuix.kmp.preference.ArrowPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
@@ -73,21 +96,27 @@ fun BookshelfScreen(
     onChangeSortMode: (Int) -> Unit,
     onImportBook: () -> Unit,
     onOpenBook: (LocalBook) -> Unit,
+    onTogglePin: (LocalBook) -> Unit,
+    onToggleFavorite: (LocalBook) -> Unit,
+    onSyncBookWebDav: (LocalBook) -> Unit,
+    onDeleteBook: (LocalBook) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val tabs = listOf("全部 (${books.size})", "在读", "未读")
+    val tabs = listOf("全部", "收藏", "在读", "未读")
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showSortPopup by remember { mutableStateOf(false) }
+    var longPressedBook by remember { mutableStateOf<LocalBook?>(null) }
 
     val localBackdrop = sharedBackdrop ?: rememberLayerBackdrop()
     val density = LocalDensity.current
-    val collapseRangePx = with(density) { 52.dp.toPx() }
+    val collapseRangePx = with(density) { 42.dp.toPx() }
     val statusBarTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val navBarBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     val gridState = rememberLazyGridState()
     val listState = rememberLazyListState()
 
-    val collapseFraction by remember(gridLayout) {
+    val rawCollapseFraction by remember(gridLayout) {
         derivedStateOf {
             val firstIdx = if (gridLayout) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex
             val offsetPx = if (gridLayout) gridState.firstVisibleItemScrollOffset else listState.firstVisibleItemScrollOffset
@@ -95,29 +124,45 @@ fun BookshelfScreen(
         }
     }
 
+    // Smoothly snap top bar when scrolling finishes so the title NEVER stays stuck halfway!
+    val isScrolling by remember(gridLayout) {
+        derivedStateOf { if (gridLayout) gridState.isScrollInProgress else listState.isScrollInProgress }
+    }
+    var settledSnap by remember { mutableStateOf<Float?>(null) }
+    LaunchedEffect(isScrolling, rawCollapseFraction) {
+        if (isScrolling) {
+            settledSnap = null
+        } else if (rawCollapseFraction in 0.05f..0.95f) {
+            settledSnap = if (rawCollapseFraction >= 0.36f) 1f else 0f
+        } else {
+            settledSnap = null
+        }
+    }
+    val effectiveCollapseFraction = settledSnap ?: rawCollapseFraction
+
     val sortedBooks = remember(books, sortMode) {
-        when (sortMode) {
+        val base = when (sortMode) {
             1 -> books.sortedBy { it.name.lowercase() }
             2 -> books.sortedByDescending { it.progressPercent }
             else -> books.sortedByDescending { it.durChapterTime }
         }
+        // Pinned books always float to the top
+        base.sortedByDescending { it.isPinned }
     }
 
-    val filteredBooks = remember(sortedBooks, selectedTab) {
-        when (selectedTab) {
-            1 -> sortedBooks.filter { it.durChapterIndex > 0 || it.durChapterPos > 0 }
-            2 -> sortedBooks.filter { it.durChapterIndex == 0 && it.durChapterPos == 0 }
-            else -> sortedBooks
-        }
+    fun filterForTab(tab: Int): List<LocalBook> = when (tab) {
+        1 -> sortedBooks.filter { it.isFavorite }
+        2 -> sortedBooks.filter { it.durChapterIndex > 0 || it.durChapterPos > 0 }
+        3 -> sortedBooks.filter { it.durChapterIndex == 0 && it.durChapterPos == 0 }
+        else -> sortedBooks
     }
 
-    // Exact clearance for expanded MiuixMorphingTopBar (48dp bar + 52dp large title/subtitle + 4dp gap)
     val topContentPadding = statusBarTopDp + 104.dp
-    val bottomContentPadding = if (isLandscape16x9) 24.dp else 94.dp
+    // Generous bottom cushion ensures even a 4-book shelf can scroll far enough to center the title!
+    val bottomContentPadding = if (isLandscape16x9) 64.dp else 180.dp
 
     Box(modifier = modifier.fillMaxSize()) {
-        // IMPORTANT: `.layerBackdrop(localBackdrop)` placed BEFORE `.background(...)` records an
-        // OPAQUE surface inside the GraphicsLayer, eliminating transparent-alpha blur color blocks.
+        // Opaque background INSIDE layerBackdrop guarantees true progressive Gaussian blur with zero color blocks
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -139,27 +184,58 @@ fun BookshelfScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                     modifier = Modifier.fillMaxSize(),
                 ) {
-                    // TabRow lives inside the scrollable grid so it NEVER overlaps covers
-                    // and moves cohesively with the books under the morphing top bar.
                     item(key = "__tabs__", span = { GridItemSpan(maxLineSpan) }) {
-                        TabRow(
+                        MiuixSegmentedTabs(
                             tabs = tabs,
-                            selectedTabIndex = selectedTab,
-                            onTabSelected = { selectedTab = it },
+                            selectedIndex = selectedTab,
+                            onSelected = { selectedTab = it },
                             modifier = Modifier.padding(bottom = 4.dp),
                         )
                     }
 
-                    if (filteredBooks.isEmpty()) {
-                        item(key = "__empty__", span = { GridItemSpan(maxLineSpan) }) {
-                            EmptyBookshelfCard()
-                        }
-                    } else {
-                        items(filteredBooks, key = { it.id }) { book ->
-                            BookGridItem(
-                                book = book,
-                                onClick = { onOpenBook(book) },
-                            )
+                    // Nonlinear directional horizontal slide transition when switching category tabs
+                    item(key = "__grid_body__", span = { GridItemSpan(maxLineSpan) }) {
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = {
+                                val dir = if (targetState > initialState) 1 else -1
+                                (slideInHorizontally(tween(280, easing = HyperOsMotion.EaseOutQuint)) { dir * it / 3 } +
+                                    fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)))
+                                    .togetherWith(
+                                        slideOutHorizontally(tween(220, easing = HyperOsMotion.EaseOutQuint)) { -dir * it / 4 } +
+                                            fadeOut(tween(150)),
+                                    )
+                            },
+                            label = "bookshelfCategorySlide",
+                        ) { tab ->
+                            val tabBooks = filterForTab(tab)
+                            if (tabBooks.isEmpty()) {
+                                EmptyBookshelfCard(tab)
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    tabBooks.chunked(columns).forEach { rowBooks ->
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(11.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            rowBooks.forEach { book ->
+                                                BookGridItem(
+                                                    book = book,
+                                                    onClick = { onOpenBook(book) },
+                                                    onLongClick = {
+                                                        PlatformBridge.hapticMedium()
+                                                        longPressedBook = book
+                                                    },
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                            }
+                                            repeat(columns - rowBooks.size) {
+                                                Spacer(modifier = Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -176,45 +252,108 @@ fun BookshelfScreen(
                     modifier = Modifier.fillMaxSize(),
                 ) {
                     item(key = "__tabs__") {
-                        TabRow(
+                        MiuixSegmentedTabs(
                             tabs = tabs,
-                            selectedTabIndex = selectedTab,
-                            onTabSelected = { selectedTab = it },
+                            selectedIndex = selectedTab,
+                            onSelected = { selectedTab = it },
                             modifier = Modifier.padding(bottom = 4.dp),
                         )
                     }
 
-                    if (filteredBooks.isEmpty()) {
-                        item(key = "__empty__") {
-                            EmptyBookshelfCard()
-                        }
-                    } else {
-                        items(filteredBooks, key = { it.id }) { book ->
-                            BookListItem(
-                                book = book,
-                                onClick = { onOpenBook(book) },
-                            )
+                    item(key = "__list_body__") {
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = {
+                                val dir = if (targetState > initialState) 1 else -1
+                                (slideInHorizontally(tween(280, easing = HyperOsMotion.EaseOutQuint)) { dir * it / 3 } +
+                                    fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)))
+                                    .togetherWith(
+                                        slideOutHorizontally(tween(220, easing = HyperOsMotion.EaseOutQuint)) { -dir * it / 4 } +
+                                            fadeOut(tween(150)),
+                                    )
+                            },
+                            label = "bookshelfListCategorySlide",
+                        ) { tab ->
+                            val tabBooks = filterForTab(tab)
+                            if (tabBooks.isEmpty()) {
+                                EmptyBookshelfCard(tab)
+                            } else {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    tabBooks.forEach { book ->
+                                        BookListItem(
+                                            book = book,
+                                            onClick = { onOpenBook(book) },
+                                            onLongClick = {
+                                                PlatformBridge.hapticMedium()
+                                                longPressedBook = book
+                                            },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
 
-        // Continuous Morphing HyperOS Top Bar (single title smoothly shrinks & glides left->center)
+        // Curved-Path Morphing Top Bar with True Progressive Gaussian Blur & Authentic Miuix OverlayListPopup
         Box(modifier = Modifier.align(Alignment.TopCenter)) {
             MiuixMorphingTopBar(
                 title = "书架",
-                subtitle = if (statusMessage.isNullOrBlank()) "本地藏书 · SE 3" else statusMessage,
-                collapseFraction = collapseFraction,
+                subtitle = if (statusMessage.isNullOrBlank()) "本地藏书 · 共 ${books.size} 本" else statusMessage,
+                collapseFraction = effectiveCollapseFraction,
                 backdrop = localBackdrop,
                 blurEnabled = blurEnabled,
                 actions = {
-                    TopBarActionPill(
-                        label = if (gridLayout) "排序" else "列表",
-                        onClick = { showSortPopup = !showSortPopup },
-                    )
-                    TopBarActionPill(
-                        label = "+ 导入",
+                    // Authentic Miuix OverlayListPopup anchored directly to the Sort button (Requirement #8)
+                    Box {
+                        TopBarIconPill(
+                            icon = MiuixReaderIcons.SortMenu,
+                            contentDescription = "排序与视图",
+                            onClick = { showSortPopup = true },
+                        )
+                        val menuOptions = listOf(
+                            "按最近阅读排序",
+                            "按书名排序",
+                            "按阅读进度排序",
+                            if (gridLayout) "切换为紧凑列表" else "切换为封面网格",
+                        )
+                        OverlayListPopup(
+                            show = showSortPopup,
+                            alignment = PopupPositionProvider.Align.TopEnd,
+                            onDismissRequest = { showSortPopup = false },
+                        ) {
+                            ListPopupColumn {
+                                menuOptions.forEachIndexed { idx, label ->
+                                    val isSelected = idx == sortMode
+                                    DropdownImpl(
+                                        item = DropdownItem(
+                                            text = label,
+                                            selected = isSelected,
+                                            onClick = {
+                                                PlatformBridge.hapticLight()
+                                                if (idx == 3) onToggleLayout() else onChangeSortMode(idx)
+                                                showSortPopup = false
+                                            },
+                                        ),
+                                        optionSize = menuOptions.size,
+                                        isSelected = isSelected,
+                                        index = idx,
+                                        onSelectedIndexChange = {
+                                            PlatformBridge.hapticLight()
+                                            if (idx == 3) onToggleLayout() else onChangeSortMode(idx)
+                                            showSortPopup = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    TopBarIconPill(
+                        icon = MiuixReaderIcons.Plus,
+                        contentDescription = "导入本地书籍",
                         highlighted = true,
                         onClick = {
                             showSortPopup = false
@@ -225,50 +364,84 @@ fun BookshelfScreen(
             )
         }
 
-        if (showSortPopup) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { showSortPopup = false },
-            )
-        }
+        // Long-Press Book Action Sheet (Requirement #4: 置顶 / 收藏 / 主动同步 / 删除)
+        val targetBook = longPressedBook
+        OverlayBottomSheet(
+            show = targetBook != null,
+            title = targetBook?.name ?: "书籍操作",
+            insideMargin = DpSize(16.dp, 0.dp),
+            defaultWindowInsetsPadding = false,
+            onDismissRequest = { longPressedBook = null },
+        ) {
+            if (targetBook != null) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = navBarBottomDp + 24.dp),
+                ) {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column {
+                            ArrowPreference(
+                                title = if (targetBook.isPinned) "取消置顶" else "置顶书籍",
+                                summary = if (targetBook.isPinned) "恢复按当前排序规则排列" else "将本书固定在书架最前方",
+                                onClick = {
+                                    PlatformBridge.hapticLight()
+                                    onTogglePin(targetBook)
+                                    longPressedBook = null
+                                },
+                            )
+                            ArrowPreference(
+                                title = if (targetBook.isFavorite) "取消收藏" else "加入收藏",
+                                summary = if (targetBook.isFavorite) "从「收藏」分组移除" else "标记星标并在「收藏」分类中快速访问",
+                                onClick = {
+                                    PlatformBridge.hapticLight()
+                                    onToggleFavorite(targetBook)
+                                    longPressedBook = null
+                                },
+                            )
+                            ArrowPreference(
+                                title = "主动同步进度（WebDAV）",
+                                summary = "对齐 HapeLee/legado-with-MD3 的 bookProgress 协议（M4 接入实装）",
+                                onClick = {
+                                    PlatformBridge.hapticLight()
+                                    onSyncBookWebDav(targetBook)
+                                    longPressedBook = null
+                                },
+                            )
+                        }
+                    }
 
-        MiuixAnchoredPopupMenu(
-            expanded = showSortPopup,
-            items = listOf(
-                "按最近阅读排序",
-                "按书名排序",
-                "按阅读进度排序",
-                if (gridLayout) "切换为紧凑列表视图" else "切换为 3 列封面网格",
-            ),
-            selectedIndex = sortMode,
-            backdrop = localBackdrop,
-            blurEnabled = blurEnabled,
-            onDismiss = { showSortPopup = false },
-            onSelect = { idx ->
-                if (idx == 3) {
-                    onToggleLayout()
-                } else {
-                    onChangeSortMode(idx)
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        ArrowPreference(
+                            title = "删除书籍",
+                            summary = if (targetBook.filePath != null) "移出书架并删除本地沙盒原文件" else "从书架移除该示例书籍",
+                            onClick = {
+                                PlatformBridge.hapticMedium()
+                                onDeleteBook(targetBook)
+                                longPressedBook = null
+                            },
+                        )
+                    }
                 }
-            },
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = statusBarTopDp + 52.dp, end = 12.dp),
-        )
+            }
+        }
     }
 }
 
 @Composable
-private fun EmptyBookshelfCard() {
+private fun EmptyBookshelfCard(tab: Int) {
+    val msg = when (tab) {
+        1 -> "长按任意书籍封面即可加入收藏"
+        2 -> "开始阅读任意书籍后会出现在这里"
+        3 -> "所有书籍都已翻阅过"
+        else -> "点击右上角「+」导入本地 TXT / EPUB"
+    }
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 64.dp),
+            .padding(vertical = 56.dp),
     ) {
         Card {
             Column(
@@ -282,7 +455,7 @@ private fun EmptyBookshelfCard() {
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "点击右上角「+ 导入」选取本地 TXT / EPUB",
+                    text = msg,
                     fontSize = 13.sp,
                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                 )
@@ -292,8 +465,9 @@ private fun EmptyBookshelfCard() {
 }
 
 @Composable
-private fun TopBarActionPill(
-    label: String,
+private fun TopBarIconPill(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
     highlighted: Boolean = false,
     onClick: () -> Unit,
 ) {
@@ -308,17 +482,18 @@ private fun TopBarActionPill(
         MiuixTheme.colorScheme.onSurface
     }
     Box(
+        contentAlignment = Alignment.Center,
         modifier = Modifier
-            .hyperOsPressScale(pressedScale = 0.93f, onClick = onClick)
-            .clip(RoundedCornerShape(16.dp))
-            .background(bg)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .size(36.dp)
+            .hyperOsPressScale(pressedScale = 0.90f, hapticOnTap = true, onClick = onClick)
+            .clip(CircleShape)
+            .background(bg),
     ) {
-        Text(
-            text = label,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-            color = fg,
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = fg,
+            modifier = Modifier.size(18.dp),
         )
     }
 }
@@ -327,13 +502,17 @@ private fun TopBarActionPill(
 private fun BookGridItem(
     book: LocalBook,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val baseTint = Color(book.coverTintHex)
     val coverShape = RoundedCornerShape(13.dp)
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .hyperOsPressScale(pressedScale = 0.955f, onClick = onClick),
+        modifier = modifier
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
     ) {
         Box(
             modifier = Modifier
@@ -364,6 +543,37 @@ private fun BookGridItem(
                 )
                 .padding(8.dp),
         ) {
+            // Top-left pin / favorite badges
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.align(Alignment.TopStart),
+            ) {
+                if (book.isPinned) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.32f))
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "顶",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                    }
+                }
+                if (book.isFavorite) {
+                    Icon(
+                        imageVector = MiuixReaderIcons.StarFilled,
+                        contentDescription = "已收藏",
+                        tint = Color(0xFFFFD166),
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -463,12 +673,16 @@ private fun BookGridItem(
 private fun BookListItem(
     book: LocalBook,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val baseTint = Color(book.coverTintHex)
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .hyperOsPressScale(pressedScale = 0.975f, onClick = onClick),
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -493,14 +707,36 @@ private fun BookListItem(
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = book.name,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MiuixTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    if (book.isPinned) {
+                        Text(
+                            text = "[顶]",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MiuixTheme.colorScheme.primary,
+                        )
+                    }
+                    Text(
+                        text = book.name,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (book.isFavorite) {
+                        Icon(
+                            imageVector = MiuixReaderIcons.StarFilled,
+                            contentDescription = "已收藏",
+                            tint = Color(0xFFF59E0B),
+                            modifier = Modifier.size(14.dp),
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = "${book.author.ifBlank { "本地导入" }} · 共 ${book.totalChapters} 章",

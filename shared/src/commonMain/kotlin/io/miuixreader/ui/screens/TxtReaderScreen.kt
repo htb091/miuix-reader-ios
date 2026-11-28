@@ -5,6 +5,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
@@ -13,6 +15,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,6 +40,8 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,13 +63,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -83,15 +91,18 @@ import io.miuixreader.engine.txt.LegadoTxtTocEngine
 import io.miuixreader.model.BookFormat
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.PlatformBridge
+import io.miuixreader.ui.icons.MiuixReaderIcons
 import io.miuixreader.ui.miuix.HyperOsMotion
+import io.miuixreader.ui.miuix.MiuixSegmentedTabs
 import io.miuixreader.ui.miuix.hyperOsPressScale
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
 import io.miuixreader.ui.theme.ReaderSettings
 import io.miuixreader.ui.theme.ReadingPalette
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Slider
-import top.yukonga.miuix.kmp.basic.TabRow
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
@@ -100,6 +111,21 @@ import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private data class SearchHit(
+    val chapterIndex: Int,
+    val chapterTitle: String,
+    val charOffsetInChapter: Int,
+    val snippet: String,
+)
+
+private fun resolveFontWeight(index: Int, legacyBold: Boolean): FontWeight = when (index) {
+    0 -> FontWeight.Light
+    1 -> if (legacyBold) FontWeight.Medium else FontWeight.Normal
+    2 -> FontWeight.Medium
+    3 -> FontWeight.Bold
+    else -> FontWeight.Normal
+}
 
 @Composable
 fun TxtReaderScreen(
@@ -136,8 +162,10 @@ fun TxtReaderScreen(
 
     var showHud by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
-    var showCustomizeSheet by remember { mutableStateOf(false) }
-    var customizeTab by remember { mutableIntStateOf(0) }
+    var showSearchSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
+    var autoPageRunning by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -150,31 +178,29 @@ fun TxtReaderScreen(
         PlatformBridge.updateStatusBarStyle(darkIcons = !palette.isDark)
     }
 
+    val effectiveFontWeight = resolveFontWeight(settings.fontWeightIndex, settings.boldText)
     val bodyStyle = remember(
         settings.fontSizeSp,
         settings.lineHeightMultiplier,
         settings.letterSpacingSp,
-        settings.boldText,
+        effectiveFontWeight,
         palette,
     ) {
         TextStyle(
             fontSize = settings.fontSizeSp.sp,
             lineHeight = (settings.fontSizeSp * settings.lineHeightMultiplier).sp,
             letterSpacing = settings.letterSpacingSp.sp,
-            fontWeight = if (settings.boldText) FontWeight.Medium else FontWeight.Normal,
+            fontWeight = effectiveFontWeight,
             color = palette.textColor,
         )
     }
 
-    // Zero-Recomposition 60fps Drag State:
-    // `activeDirection` only flips on drag start/end; `dragOffsetState` is ONLY read inside
-    // `Modifier.graphicsLayer` and `Canvas` (Draw phase), so BookPageSheetContent NEVER recomposes mid-turn!
+    // Zero-Recomposition 60fps Drag State
     var activeDirection by remember { mutableStateOf<ReaderTurnDirection?>(null) }
     val dragOffsetState = remember { mutableFloatStateOf(0f) }
     var isSettling by remember { mutableStateOf(false) }
     val settleAnim = remember { Animatable(0f) }
 
-    // Full edge-to-edge root Box: NO outer windowInsetsPadding so page turn & shadow flow THROUGH the status bar!
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -209,10 +235,9 @@ fun TxtReaderScreen(
                 letterSpacingSp = settings.letterSpacingSp,
                 paragraphSpacingLines = if (settings.paragraphGapEnabled) 1 else 0,
                 firstLineIndent = settings.firstLineIndent,
-                boldText = settings.boldText,
+                boldText = settings.fontWeightIndex >= 2,
             )
 
-            // In-memory per-spec chapter pagination cache: prevents re-measuring TextMeasurer on every turn
             val chapterCache = remember(fullText, chapters, paginationSpec, bodyStyle) {
                 mutableMapOf<Int, List<PaginatedPage>>()
             }
@@ -236,11 +261,9 @@ fun TxtReaderScreen(
             val currentPages = remember(chapterCache, currentChapterIdx) {
                 getChapterPages(currentChapterIdx)
             }
-
             val prevChapterLastPage = remember(chapterCache, currentChapterIdx) {
                 if (currentChapterIdx > 0) getChapterPages(currentChapterIdx - 1).lastOrNull() else null
             }
-
             val nextChapterFirstPage = remember(chapterCache, currentChapterIdx) {
                 if (currentChapterIdx < chapters.lastIndex) getChapterPages(currentChapterIdx + 1).firstOrNull() else null
             }
@@ -299,6 +322,8 @@ fun TxtReaderScreen(
                         } else if (currentChapterIdx < chapters.lastIndex) {
                             currentChapterIdx++
                             currentPageInChapter = 0
+                        } else {
+                            autoPageRunning = false
                         }
                     }
 
@@ -316,7 +341,10 @@ fun TxtReaderScreen(
             fun triggerAnimatedTurn(direction: ReaderTurnDirection) {
                 if (isSettling) return
                 val available = if (direction == ReaderTurnDirection.NEXT) nextPage != null else previousPage != null
-                if (!available) return
+                if (!available) {
+                    if (direction == ReaderTurnDirection.NEXT) autoPageRunning = false
+                    return
+                }
 
                 if (settings.transitionMode == ReaderTransitionMode.NONE) {
                     commitTurn(direction)
@@ -349,6 +377,25 @@ fun TxtReaderScreen(
                     dragOffsetState.floatValue = 0f
                     activeDirection = null
                     isSettling = false
+                }
+            }
+
+            // Live Auto-Page Turn loop (smooth Parallax / Cover / Slide turning at user-set interval)
+            LaunchedEffect(
+                autoPageRunning,
+                settings.autoPageIntervalSec,
+                currentChapterIdx,
+                safePageIdx,
+                showHud,
+                showSettingsSheet,
+                showTocSheet,
+                showSearchSheet,
+            ) {
+                if (autoPageRunning && !showHud && !showSettingsSheet && !showTocSheet && !showSearchSheet) {
+                    delay(settings.autoPageIntervalSec.coerceIn(3, 30) * 1000L)
+                    if (autoPageRunning && !showHud) {
+                        triggerAnimatedTurn(ReaderTurnDirection.NEXT)
+                    }
                 }
             }
 
@@ -401,6 +448,8 @@ fun TxtReaderScreen(
                                 fontSize = (settings.fontSizeSp + 3.5f).sp,
                                 fontWeight = FontWeight.Bold,
                                 color = palette.textColor,
+                                textAlign = if (settings.titleCentered) TextAlign.Center else TextAlign.Start,
+                                modifier = Modifier.fillMaxWidth(),
                             )
                             Spacer(modifier = Modifier.height(14.dp))
                             Text(text = chapterText, style = bodyStyle)
@@ -427,7 +476,7 @@ fun TxtReaderScreen(
                     }
                 }
             } else {
-                // Full-screen edge-to-edge 60fps Paginated Page-Turn Surface (synchronizes THROUGH status bar!)
+                // Full-bleed edge-to-edge 60fps Paginated Page-Turn Surface
                 val mode = settings.transitionMode
                 val parallaxFraction = settings.parallaxFraction
 
@@ -489,6 +538,7 @@ fun TxtReaderScreen(
                                 onDragStart = {
                                     if (isSettling) return@detectHorizontalDragGestures
                                     showHud = false
+                                    autoPageRunning = false
                                     lockedDirection = null
                                     totalDelta = 0f
                                     lastDelta = 0f
@@ -591,7 +641,6 @@ fun TxtReaderScreen(
                     val dir = activeDirection
                     val currentOnTop = dir == ReaderTurnDirection.NEXT && mode != ReaderTransitionMode.FADE
 
-                    // Layer-only GPU transforms: reads `dragOffsetState.floatValue` ONLY in draw/layer phase!
                     @Composable
                     fun NextPageLayer() {
                         if (dir == ReaderTurnDirection.NEXT && nextPage != null) {
@@ -626,9 +675,7 @@ fun TxtReaderScreen(
                                         val prog = (abs(dragOffsetState.floatValue) / viewportWidthPx).coerceIn(0f, 1f)
                                         val maxDim = if (mode == ReaderTransitionMode.PARALLAX) 0.14f else 0.10f
                                         val dim = ((1f - prog) * maxDim).coerceIn(0f, maxDim)
-                                        if (dim > 0.002f) {
-                                            drawRect(Color.Black.copy(alpha = dim))
-                                        }
+                                        if (dim > 0.002f) drawRect(Color.Black.copy(alpha = dim))
                                     }
                                 }
                             }
@@ -681,9 +728,7 @@ fun TxtReaderScreen(
                                         val prog = (abs(dragOffsetState.floatValue) / viewportWidthPx).coerceIn(0f, 1f)
                                         val maxDim = if (mode == ReaderTransitionMode.PARALLAX) 0.14f else 0.10f
                                         val dim = (prog * maxDim).coerceIn(0f, maxDim)
-                                        if (dim > 0.002f) {
-                                            drawRect(Color.Black.copy(alpha = dim))
-                                        }
+                                        if (dim > 0.002f) drawRect(Color.Black.copy(alpha = dim))
                                     }
                                 }
                             }
@@ -733,7 +778,7 @@ fun TxtReaderScreen(
                         }
                     }
 
-                    // Dynamic Legado Parallax (18dp) / Cover (36dp) edge shadow spanning y = 0..height (including status bar!)
+                    // Dynamic Legado Parallax (18dp) / Cover (36dp) edge shadow through status bar
                     if (dir != null && (mode == ReaderTransitionMode.PARALLAX || mode == ReaderTransitionMode.COVER)) {
                         val isParallax = mode == ReaderTransitionMode.PARALLAX
                         val shadowWidthPx = with(density) {
@@ -773,7 +818,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Optional eye-care warm soft-glow tint overlay (full-bleed through status bar!)
+        // Optional eye-care warm soft-glow overlay
         if (settings.warmGlowOverlayAlpha > 0.005f) {
             Box(
                 modifier = Modifier
@@ -782,7 +827,48 @@ fun TxtReaderScreen(
             )
         }
 
-        // Floating Miuix Soft-Glow Top HUD Bar (backdrop = null -> zero offscreen copy during page turns!)
+        // Subtle live indicator pill when Auto-Page is active and HUD is hidden
+        AnimatedVisibility(
+            visible = autoPageRunning && !showHud,
+            enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.85f),
+            exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.85f),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(end = 14.dp, bottom = 24.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .hyperOsPressScale(hapticOnTap = true) { autoPageRunning = false }
+                    .miuixSoftGlowSurface(
+                        backdrop = null,
+                        shape = RoundedCornerShape(16.dp),
+                        isDark = palette.isDark,
+                        tintColor = if (palette.isDark) Color(0xFF222228) else Color(0xFFFAFAFC),
+                        elevation = 8.dp,
+                    )
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Icon(
+                        imageVector = MiuixReaderIcons.AutoPause,
+                        contentDescription = "暂停自动翻页",
+                        tint = MiuixTheme.colorScheme.primary,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "自动翻页中 (${settings.autoPageIntervalSec}s)",
+                        fontSize = 11.sp,
+                        color = MiuixTheme.colorScheme.primary,
+                    )
+                }
+            }
+        }
+
+        // Separated Miuix Top HUD: Left circular back button + Right book/chapter capsule (Requirement #3)
         AnimatedVisibility(
             visible = showHud,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
@@ -794,31 +880,56 @@ fun TxtReaderScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
             val hudText = if (palette.isDark) Color(0xFFF2F2F7) else Color(0xFF1C1C1E)
+            val hudBg = if (palette.isDark) Color(0xFF202026) else Color(0xFFFAFAFC)
+            val currentChapterTitle = chapters.getOrNull(currentChapterIdx)?.title ?: "正文"
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                    .miuixSoftGlowSurface(
-                        backdrop = null,
-                        shape = RoundedCornerShape(18.dp),
-                        isDark = palette.isDark,
-                        tintColor = if (palette.isDark) Color(0xFF202026) else Color(0xFFFAFAFC),
-                        elevation = 12.dp,
-                    )
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                Text(
-                    text = "‹ 书架",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MiuixTheme.colorScheme.primary,
+                // Detached Miuix circular back control
+                Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .hyperOsPressScale(onClick = onBack)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
+                        .size(44.dp)
+                        .hyperOsPressScale(pressedScale = 0.90f, hapticOnTap = true) {
+                            autoPageRunning = false
+                            onBack()
+                        }
+                        .miuixSoftGlowSurface(
+                            backdrop = null,
+                            shape = CircleShape,
+                            isDark = palette.isDark,
+                            tintColor = hudBg,
+                            elevation = 10.dp,
+                        ),
+                ) {
+                    Icon(
+                        imageVector = MiuixReaderIcons.BackChevron,
+                        contentDescription = "返回书架",
+                        tint = hudText,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                // Detached Miuix capsule showing ONLY Book Title (large) + Chapter Title (small)
+                Column(
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .miuixSoftGlowSurface(
+                            backdrop = null,
+                            shape = RoundedCornerShape(22.dp),
+                            isDark = palette.isDark,
+                            tintColor = hudBg,
+                            elevation = 10.dp,
+                        )
+                        .padding(horizontal = 16.dp),
+                ) {
                     Text(
                         text = book.name,
                         fontSize = 14.sp,
@@ -828,8 +939,8 @@ fun TxtReaderScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${settings.transitionMode.displayName}翻页 · ${parseResult.matchedRule?.name ?: "智能分节"}",
-                        fontSize = 10.sp,
+                        text = currentChapterTitle,
+                        fontSize = 11.sp,
                         color = hudText.copy(alpha = 0.62f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -838,9 +949,9 @@ fun TxtReaderScreen(
             }
         }
 
-        // Floating Miuix Soft-Glow Bottom HUD Bar
+        // Clean 4-Icon Bottom Floating HUD Bar (Requirement #2: TOC / AutoPage / Search / Settings)
         AnimatedVisibility(
-            visible = showHud && !showTocSheet && !showCustomizeSheet,
+            visible = showHud && !showTocSheet && !showSettingsSheet && !showSearchSheet,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
                 slideInVertically(tween(280, easing = HyperOsMotion.EaseOutQuint)) { it / 2 },
             exit = fadeOut(tween(160)) +
@@ -850,28 +961,38 @@ fun TxtReaderScreen(
                 .windowInsetsPadding(WindowInsets.safeDrawing),
         ) {
             val hudText = if (palette.isDark) Color(0xFFF2F2F7) else Color(0xFF1C1C1E)
+            val hudBg = if (palette.isDark) Color(0xFF202026) else Color(0xFFFAFAFC)
             var sliderChapter by remember(currentChapterIdx) {
                 mutableFloatStateOf(currentChapterIdx.toFloat())
             }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp)
                     .miuixSoftGlowSurface(
                         backdrop = null,
-                        shape = RoundedCornerShape(22.dp),
+                        shape = RoundedCornerShape(24.dp),
                         isDark = palette.isDark,
-                        tintColor = if (palette.isDark) Color(0xFF202026) else Color(0xFFFAFAFC),
+                        tintColor = hudBg,
                         elevation = 14.dp,
                     )
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
+                // Chapter progress slider with minimalist icon steppers
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    HudButton("上章", enabled = currentChapterIdx > 0, textColor = hudText) {
+                    ReaderIconCircleButton(
+                        icon = MiuixReaderIcons.BackChevron,
+                        contentDescription = "上一章",
+                        enabled = currentChapterIdx > 0,
+                        tint = hudText,
+                        size = 34.dp,
+                        iconSize = 17.dp,
+                    ) {
                         if (currentChapterIdx > 0) {
                             currentChapterIdx--
                             currentPageInChapter = 0
@@ -892,7 +1013,14 @@ fun TxtReaderScreen(
                             valueRange = 0f..maxRange,
                         )
                     }
-                    HudButton("下章", enabled = currentChapterIdx < chapters.lastIndex, textColor = hudText) {
+                    ReaderIconCircleButton(
+                        icon = MiuixReaderIcons.NextChevron,
+                        contentDescription = "下一章",
+                        enabled = currentChapterIdx < chapters.lastIndex,
+                        tint = hudText,
+                        size = 34.dp,
+                        iconSize = 17.dp,
+                    ) {
                         if (currentChapterIdx < chapters.lastIndex) {
                             currentChapterIdx++
                             currentPageInChapter = 0
@@ -902,275 +1030,395 @@ fun TxtReaderScreen(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
+                // 4 Crisp Miuix Icon-Only Action Buttons: 目录 / 自动翻页 / 搜索 / 设置
                 Row(
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    HudButton("目录", textColor = hudText) { showTocSheet = true }
-                    HudButton("翻页(${settings.transitionMode.displayName})", textColor = hudText) {
-                        customizeTab = 1
-                        showCustomizeSheet = true
-                    }
-                    HudButton("排版", textColor = hudText) {
-                        customizeTab = 0
-                        showCustomizeSheet = true
-                    }
-                    HudButton(
-                        label = if (palette.isDark) "日间" else "夜间",
-                        textColor = hudText,
+                    ReaderIconCircleButton(
+                        icon = MiuixReaderIcons.TocList,
+                        contentDescription = "目录",
+                        tint = hudText,
+                    ) { showTocSheet = true }
+
+                    ReaderIconCircleButton(
+                        icon = if (autoPageRunning) MiuixReaderIcons.AutoPause else MiuixReaderIcons.AutoPlay,
+                        contentDescription = "自动翻页",
+                        highlighted = autoPageRunning,
+                        tint = if (autoPageRunning) MiuixTheme.colorScheme.primary else hudText,
                     ) {
-                        val next = if (palette.isDark) ReadingPalette.WARM_SEPIA else ReadingPalette.NIGHT_GRAY
-                        onUpdateSettings(settings.copy(palette = next))
+                        autoPageRunning = !autoPageRunning
+                        if (autoPageRunning) showHud = false
                     }
+
+                    ReaderIconCircleButton(
+                        icon = MiuixReaderIcons.Search,
+                        contentDescription = "全书搜索",
+                        tint = hudText,
+                    ) { showSearchSheet = true }
+
+                    ReaderIconCircleButton(
+                        icon = MiuixReaderIcons.Settings,
+                        contentDescription = "阅读设置",
+                        tint = hudText,
+                    ) { showSettingsSheet = true }
                 }
             }
         }
 
-        // Authentic Miuix OverlayBottomSheet: Rich 4-Tab Reader Customization
+        // Legado-Style Unified Reader Settings Sheet (Requirements #1, #2, #5, #6, #7)
         OverlayBottomSheet(
-            show = showCustomizeSheet,
-            title = "阅读界面与翻页设置",
+            show = showSettingsSheet,
+            title = "阅读设置",
             insideMargin = DpSize(16.dp, 0.dp),
-            onDismissRequest = { showCustomizeSheet = false },
+            defaultWindowInsetsPadding = false,
+            onDismissRequest = { showSettingsSheet = false },
         ) {
+            val settingsTabs = listOf("主题", "排版", "翻页", "分章")
+            val pagerState = rememberPagerState(initialPage = 0, pageCount = { settingsTabs.size })
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 12.dp),
+                    .fillMaxHeight(if (isLandscape16x9) 0.78f else 0.64f)
+                    .padding(bottom = navBarBottomDp + 12.dp),
             ) {
-                TabRow(
-                    tabs = listOf("排版", "翻页", "界面", "分章"),
-                    selectedTabIndex = customizeTab,
-                    onTabSelected = { customizeTab = it },
+                MiuixSegmentedTabs(
+                    tabs = settingsTabs,
+                    selectedIndex = pagerState.currentPage,
+                    onSelected = { target ->
+                        coroutineScope.launch {
+                            pagerState.animateScrollToPage(
+                                page = target,
+                                animationSpec = tween(280, easing = HyperOsMotion.EaseOutQuint),
+                            )
+                        }
+                    },
                 )
                 Spacer(modifier = Modifier.height(12.dp))
 
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .fillMaxHeight(if (isLandscape16x9) 0.58f else 0.52f)
-                        .verticalScroll(rememberScrollState())
-                        .padding(bottom = 16.dp),
-                ) {
-                    when (customizeTab) {
-                        0 -> {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column {
-                                    SliderPreference(
-                                        value = settings.fontSizeSp,
-                                        onValueChange = {
-                                            onUpdateSettings(settings.copy(fontSizeSp = (it * 2f).roundToInt() / 2f))
-                                        },
-                                        title = "正文字号",
-                                        valueText = "${settings.fontSizeSp} sp",
-                                        valueRange = 13f..26f,
-                                    )
-                                    SliderPreference(
-                                        value = settings.lineHeightMultiplier,
-                                        onValueChange = {
-                                            onUpdateSettings(settings.copy(lineHeightMultiplier = (it * 20f).roundToInt() / 20f))
-                                        },
-                                        title = "行距倍数",
-                                        valueText = "${(settings.lineHeightMultiplier * 100).roundToInt()}%",
-                                        valueRange = 1.25f..2.20f,
-                                    )
-                                    SliderPreference(
-                                        value = settings.horizontalPaddingDp,
-                                        onValueChange = {
-                                            onUpdateSettings(settings.copy(horizontalPaddingDp = it.roundToInt().toFloat()))
-                                        },
-                                        title = "左右边距",
-                                        valueText = "${settings.horizontalPaddingDp.roundToInt()} dp",
-                                        valueRange = 8f..34f,
-                                    )
-                                    SliderPreference(
-                                        value = settings.letterSpacingSp,
-                                        onValueChange = {
-                                            onUpdateSettings(settings.copy(letterSpacingSp = (it * 10f).roundToInt() / 10f))
-                                        },
-                                        title = "字间距",
-                                        valueText = "${settings.letterSpacingSp} sp",
-                                        valueRange = 0f..2.5f,
-                                    )
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) { page ->
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(bottom = 16.dp),
+                    ) {
+                        when (page) {
+                            0 -> {
+                                // Tab 0: Legado GlobalThemePage style (Day/Night quick switch + Aa cards + Eye care)
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column {
+                                        SwitchPreference(
+                                            title = "夜间阅读模式",
+                                            summary = if (palette.isDark) "当前为暗色纸张（状态栏已自动反白）" else "一键切换至暗夜深灰纸张",
+                                            checked = palette.isDark,
+                                            onCheckedChange = { dark ->
+                                                PlatformBridge.hapticLight()
+                                                onUpdateSettings(
+                                                    settings.copy(
+                                                        palette = if (dark) ReadingPalette.NIGHT_GRAY else ReadingPalette.WARM_SEPIA,
+                                                    ),
+                                                )
+                                            },
+                                        )
+                                    }
                                 }
-                            }
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column {
-                                    SwitchPreference(
-                                        title = "段落首行缩进",
-                                        summary = "中文排版自动补齐两格全角缩进",
-                                        checked = settings.firstLineIndent,
-                                        onCheckedChange = { onUpdateSettings(settings.copy(firstLineIndent = it)) },
-                                    )
-                                    SwitchPreference(
-                                        title = "段间空行",
-                                        summary = "增大段落呼吸感，长文阅读更轻松",
-                                        checked = settings.paragraphGapEnabled,
-                                        onCheckedChange = { onUpdateSettings(settings.copy(paragraphGapEnabled = it)) },
-                                    )
-                                    SwitchPreference(
-                                        title = "正文微加粗",
-                                        summary = "提升 SE 3 4.7 寸屏户外对比度",
-                                        checked = settings.boldText,
-                                        onCheckedChange = { onUpdateSettings(settings.copy(boldText = it)) },
-                                    )
-                                }
-                            }
-                        }
 
-                        1 -> {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column {
-                                    OverlayDropdownPreference(
-                                        title = "翻页动画（移植自 Legado）",
-                                        summary = settings.transitionMode.description,
-                                        items = ReaderTransitionMode.entries.map { it.displayName },
-                                        selectedIndex = ReaderTransitionMode.entries.indexOf(settings.transitionMode),
-                                        onSelectedIndexChange = { idx ->
-                                            onUpdateSettings(
-                                                settings.copy(transitionMode = ReaderTransitionMode.fromIndex(idx)),
-                                            )
-                                        },
-                                    )
-                                    OverlayDropdownPreference(
-                                        title = "点击翻页热区",
-                                        summary = settings.tapZoneMode.description,
-                                        items = ReaderTapZoneMode.entries.map { it.displayName },
-                                        selectedIndex = ReaderTapZoneMode.entries.indexOf(settings.tapZoneMode),
-                                        onSelectedIndexChange = { idx ->
-                                            onUpdateSettings(
-                                                settings.copy(tapZoneMode = ReaderTapZoneMode.fromIndex(idx)),
-                                            )
-                                        },
-                                    )
-                                }
-                            }
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column {
-                                    SliderPreference(
-                                        value = settings.parallaxFraction,
-                                        onValueChange = {
-                                            onUpdateSettings(settings.copy(parallaxFraction = (it * 100f).roundToInt() / 100f))
-                                        },
-                                        title = "视差底层位移比例",
-                                        summary = "Legado 默认 22%，越大立体视差越明显",
-                                        valueText = "${(settings.parallaxFraction * 100).roundToInt()}%",
-                                        valueRange = 0.10f..0.45f,
-                                        enabled = settings.transitionMode == ReaderTransitionMode.PARALLAX,
-                                    )
-                                    SliderPreference(
-                                        value = settings.pageTurnDurationMs.toFloat(),
-                                        onValueChange = {
-                                            onUpdateSettings(settings.copy(pageTurnDurationMs = (it / 10f).roundToInt() * 10))
-                                        },
-                                        title = "非线性翻页落位时长",
-                                        valueText = "${settings.pageTurnDurationMs} ms",
-                                        valueRange = 160f..460f,
-                                    )
-                                }
-                            }
-                        }
-
-                        2 -> {
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column(modifier = Modifier.padding(14.dp)) {
-                                    Text(
-                                        text = "阅读纸张配色",
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = MiuixTheme.colorScheme.onSurface,
-                                    )
-                                    Spacer(modifier = Modifier.height(12.dp))
-                                    Row(
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        modifier = Modifier.fillMaxWidth(),
-                                    ) {
-                                        ReadingPalette.entries.forEach { option ->
-                                            val selected = option == settings.palette
-                                            Column(
-                                                horizontalAlignment = Alignment.CenterHorizontally,
-                                                modifier = Modifier.hyperOsPressScale(pressedScale = 0.92f) {
-                                                    onUpdateSettings(settings.copy(palette = option))
-                                                },
-                                            ) {
-                                                Box(
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.padding(14.dp)) {
+                                        Text(
+                                            text = "主题预设（纸张与文字配色）",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                        )
+                                        Spacer(modifier = Modifier.height(12.dp))
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            ReadingPalette.entries.forEach { option ->
+                                                val selected = option == settings.palette
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
                                                     modifier = Modifier
-                                                        .size(38.dp)
-                                                        .clip(CircleShape)
-                                                        .background(option.background)
-                                                        .border(
-                                                            width = if (selected) 2.5.dp else 1.dp,
-                                                            color = if (selected) {
-                                                                MiuixTheme.colorScheme.primary
-                                                            } else {
-                                                                MiuixTheme.colorScheme.outline
-                                                            },
-                                                            shape = CircleShape,
-                                                        ),
-                                                )
-                                                Spacer(modifier = Modifier.height(4.dp))
-                                                Text(
-                                                    text = option.displayName.take(2),
-                                                    fontSize = 11.sp,
-                                                    color = if (selected) {
-                                                        MiuixTheme.colorScheme.primary
-                                                    } else {
-                                                        MiuixTheme.colorScheme.onSurfaceVariantSummary
-                                                    },
-                                                )
+                                                        .weight(1f)
+                                                        .hyperOsPressScale(pressedScale = 0.93f, hapticOnTap = true) {
+                                                            onUpdateSettings(settings.copy(palette = option))
+                                                        },
+                                                ) {
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .height(44.dp)
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .background(option.background)
+                                                            .border(
+                                                                width = if (selected) 2.2.dp else 1.dp,
+                                                                color = if (selected) {
+                                                                    MiuixTheme.colorScheme.primary
+                                                                } else {
+                                                                    MiuixTheme.colorScheme.outline
+                                                                },
+                                                                shape = RoundedCornerShape(12.dp),
+                                                            ),
+                                                    ) {
+                                                        Text(
+                                                            text = "Aa",
+                                                            fontSize = 15.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = option.textColor,
+                                                        )
+                                                    }
+                                                    Spacer(modifier = Modifier.height(4.dp))
+                                                    Text(
+                                                        text = option.displayName.take(2),
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (selected) {
+                                                            MiuixTheme.colorScheme.primary
+                                                        } else {
+                                                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                                                        },
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
-                            }
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column {
-                                    SwitchPreference(
-                                        title = "显示页眉与页脚状态栏",
-                                        summary = "显示章节名、页码与全书进度",
-                                        checked = settings.showHeaderFooter,
-                                        onCheckedChange = { onUpdateSettings(settings.copy(showHeaderFooter = it)) },
-                                    )
-                                    SliderPreference(
-                                        value = settings.warmGlowOverlayAlpha,
-                                        onValueChange = {
-                                            onUpdateSettings(settings.copy(warmGlowOverlayAlpha = it))
-                                        },
-                                        title = "暖色护眼柔光滤镜",
-                                        valueText = "${(settings.warmGlowOverlayAlpha * 100 / 0.28f).roundToInt()}%",
-                                        valueRange = 0f..0.28f,
-                                    )
+
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column {
+                                        SliderPreference(
+                                            value = settings.warmGlowOverlayAlpha,
+                                            onValueChange = {
+                                                onUpdateSettings(settings.copy(warmGlowOverlayAlpha = it))
+                                            },
+                                            title = "护眼柔光暖色滤镜",
+                                            valueText = "${(settings.warmGlowOverlayAlpha * 100 / 0.28f).roundToInt()}%",
+                                            valueRange = 0f..0.28f,
+                                        )
+                                        SwitchPreference(
+                                            title = "显示页眉与页脚状态信息",
+                                            summary = "展示章节名、页码与全书百分比",
+                                            checked = settings.showHeaderFooter,
+                                            onCheckedChange = { onUpdateSettings(settings.copy(showHeaderFooter = it)) },
+                                        )
+                                    }
                                 }
                             }
-                        }
 
-                        else -> {
-                            val ruleItems = listOf("自动智能匹配（推荐）") +
-                                LegadoTxtTocEngine.defaultRules.map { it.name }
-                            val selectedRuleIndex = if (selectedRuleId <= 0L) {
-                                0
-                            } else {
-                                (LegadoTxtTocEngine.defaultRules.indexOfFirst { it.id == selectedRuleId } + 1)
-                                    .coerceAtLeast(0)
+                            1 -> {
+                                // Tab 1: Legado TypographyTabs style
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column {
+                                        SliderPreference(
+                                            value = settings.fontSizeSp,
+                                            onValueChange = {
+                                                onUpdateSettings(settings.copy(fontSizeSp = (it * 2f).roundToInt() / 2f))
+                                            },
+                                            title = "正文字号",
+                                            valueText = "${settings.fontSizeSp} sp",
+                                            valueRange = 13f..26f,
+                                        )
+                                        OverlayDropdownPreference(
+                                            title = "正文字重",
+                                            summary = listOf("细体 (300)", "常规 (400)", "中等 (500)", "粗体 (700)")
+                                                .getOrElse(settings.fontWeightIndex) { "常规 (400)" },
+                                            items = listOf("细体 (300)", "常规 (400)", "中等 (500)", "粗体 (700)"),
+                                            selectedIndex = settings.fontWeightIndex.coerceIn(0, 3),
+                                            onSelectedIndexChange = { idx ->
+                                                onUpdateSettings(
+                                                    settings.copy(fontWeightIndex = idx, boldText = idx >= 2),
+                                                )
+                                            },
+                                        )
+                                        SliderPreference(
+                                            value = settings.lineHeightMultiplier,
+                                            onValueChange = {
+                                                onUpdateSettings(
+                                                    settings.copy(lineHeightMultiplier = (it * 20f).roundToInt() / 20f),
+                                                )
+                                            },
+                                            title = "行距倍数",
+                                            valueText = "${(settings.lineHeightMultiplier * 100).roundToInt()}%",
+                                            valueRange = 1.25f..2.20f,
+                                        )
+                                        SliderPreference(
+                                            value = settings.letterSpacingSp,
+                                            onValueChange = {
+                                                onUpdateSettings(
+                                                    settings.copy(letterSpacingSp = (it * 10f).roundToInt() / 10f),
+                                                )
+                                            },
+                                            title = "字间距",
+                                            valueText = "${settings.letterSpacingSp} sp",
+                                            valueRange = 0f..2.5f,
+                                        )
+                                    }
+                                }
+
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column {
+                                        SliderPreference(
+                                            value = settings.horizontalPaddingDp,
+                                            onValueChange = {
+                                                onUpdateSettings(settings.copy(horizontalPaddingDp = it.roundToInt().toFloat()))
+                                            },
+                                            title = "左右边距",
+                                            valueText = "${settings.horizontalPaddingDp.roundToInt()} dp",
+                                            valueRange = 8f..34f,
+                                        )
+                                        SliderPreference(
+                                            value = settings.verticalPaddingDp,
+                                            onValueChange = {
+                                                onUpdateSettings(settings.copy(verticalPaddingDp = it.roundToInt().toFloat()))
+                                            },
+                                            title = "上下边距",
+                                            valueText = "${settings.verticalPaddingDp.roundToInt()} dp",
+                                            valueRange = 4f..26f,
+                                        )
+                                        SwitchPreference(
+                                            title = "段落首行缩进",
+                                            summary = "中文段落自动补齐两格全角缩进",
+                                            checked = settings.firstLineIndent,
+                                            onCheckedChange = { onUpdateSettings(settings.copy(firstLineIndent = it)) },
+                                        )
+                                        SwitchPreference(
+                                            title = "段间空行",
+                                            summary = "段落间增加呼吸间距",
+                                            checked = settings.paragraphGapEnabled,
+                                            onCheckedChange = { onUpdateSettings(settings.copy(paragraphGapEnabled = it)) },
+                                        )
+                                        SwitchPreference(
+                                            title = "章节标题居中",
+                                            summary = "切换章节大标题左对齐或居中排版",
+                                            checked = settings.titleCentered,
+                                            onCheckedChange = { onUpdateSettings(settings.copy(titleCentered = it)) },
+                                        )
+                                    }
+                                }
                             }
-                            Card(modifier = Modifier.fillMaxWidth()) {
-                                Column {
-                                    OverlayDropdownPreference(
-                                        title = "TXT 分章正则规则",
-                                        summary = "当前识别共 ${chapters.size} 章 · 对齐 Legado txtTocRule",
-                                        items = ruleItems,
-                                        selectedIndex = selectedRuleIndex,
-                                        onSelectedIndexChange = { idx ->
-                                            selectedRuleId = if (idx == 0) {
-                                                -1L
-                                            } else {
-                                                LegadoTxtTocEngine.defaultRules[idx - 1].id
-                                            }
-                                            currentChapterIdx = 0
-                                            currentPageInChapter = 0
-                                        },
-                                    )
+
+                            2 -> {
+                                // Tab 2: Legado PageAnim & AutoRead style
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column {
+                                        OverlayDropdownPreference(
+                                            title = "翻页动画",
+                                            summary = settings.transitionMode.description,
+                                            items = ReaderTransitionMode.entries.map { it.displayName },
+                                            selectedIndex = ReaderTransitionMode.entries.indexOf(settings.transitionMode),
+                                            onSelectedIndexChange = { idx ->
+                                                onUpdateSettings(
+                                                    settings.copy(transitionMode = ReaderTransitionMode.fromIndex(idx)),
+                                                )
+                                            },
+                                        )
+                                        OverlayDropdownPreference(
+                                            title = "点击翻页热区",
+                                            summary = settings.tapZoneMode.description,
+                                            items = ReaderTapZoneMode.entries.map { it.displayName },
+                                            selectedIndex = ReaderTapZoneMode.entries.indexOf(settings.tapZoneMode),
+                                            onSelectedIndexChange = { idx ->
+                                                onUpdateSettings(
+                                                    settings.copy(tapZoneMode = ReaderTapZoneMode.fromIndex(idx)),
+                                                )
+                                            },
+                                        )
+                                    }
+                                }
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column {
+                                        SliderPreference(
+                                            value = settings.parallaxFraction,
+                                            onValueChange = {
+                                                onUpdateSettings(
+                                                    settings.copy(parallaxFraction = (it * 100f).roundToInt() / 100f),
+                                                )
+                                            },
+                                            title = "视差底层位移比例",
+                                            summary = "Legado 默认 22%，越大立体视差越明显",
+                                            valueText = "${(settings.parallaxFraction * 100).roundToInt()}%",
+                                            valueRange = 0.10f..0.45f,
+                                            enabled = settings.transitionMode == ReaderTransitionMode.PARALLAX,
+                                        )
+                                        SliderPreference(
+                                            value = settings.pageTurnDurationMs.toFloat(),
+                                            onValueChange = {
+                                                onUpdateSettings(
+                                                    settings.copy(pageTurnDurationMs = (it / 10f).roundToInt() * 10),
+                                                )
+                                            },
+                                            title = "非线性翻页落位时长",
+                                            valueText = "${settings.pageTurnDurationMs} ms",
+                                            valueRange = 160f..460f,
+                                        )
+                                        SliderPreference(
+                                            value = settings.autoPageIntervalSec.toFloat(),
+                                            onValueChange = {
+                                                onUpdateSettings(settings.copy(autoPageIntervalSec = it.roundToInt()))
+                                            },
+                                            title = "自动翻页间隔",
+                                            summary = "点按底栏播放图标即可开启自动视差翻页",
+                                            valueText = "${settings.autoPageIntervalSec} 秒/页",
+                                            valueRange = 3f..25f,
+                                        )
+                                    }
+                                }
+                            }
+
+                            else -> {
+                                // Tab 3: Legado TXT TOC Rule & Info
+                                val ruleItems = listOf("自动智能匹配（推荐）") +
+                                    LegadoTxtTocEngine.defaultRules.map { it.name }
+                                val selectedRuleIndex = if (selectedRuleId <= 0L) {
+                                    0
+                                } else {
+                                    (LegadoTxtTocEngine.defaultRules.indexOfFirst { it.id == selectedRuleId } + 1)
+                                        .coerceAtLeast(0)
+                                }
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column {
+                                        OverlayDropdownPreference(
+                                            title = "TXT 分章正则规则",
+                                            summary = "已识别 ${chapters.size} 章 · 兼容 Legado txtTocRule",
+                                            items = ruleItems,
+                                            selectedIndex = selectedRuleIndex,
+                                            onSelectedIndexChange = { idx ->
+                                                selectedRuleId = if (idx == 0) {
+                                                    -1L
+                                                } else {
+                                                    LegadoTxtTocEngine.defaultRules[idx - 1].id
+                                                }
+                                                currentChapterIdx = 0
+                                                currentPageInChapter = 0
+                                            },
+                                        )
+                                    }
+                                }
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.padding(14.dp)) {
+                                        Text(
+                                            text = "本书信息",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                        )
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        Text(
+                                            text = "格式：${book.format.badge} · 约 ${fullText.length / 1000} 千字 · 共 ${chapters.size} 章",
+                                            fontSize = 12.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1179,7 +1427,130 @@ fun TxtReaderScreen(
             }
         }
 
-        // Fixed Full-Height TOC OverlayBottomSheet (reaches bottom cleanly, auto-scrolls to current chapter)
+        // Full-Book Keyword Search OverlayBottomSheet (Requirement #2)
+        OverlayBottomSheet(
+            show = showSearchSheet,
+            title = "全书搜索",
+            insideMargin = DpSize(16.dp, 0.dp),
+            defaultWindowInsetsPadding = false,
+            onDismissRequest = { showSearchSheet = false },
+        ) {
+            val hits = remember(searchQuery, fullText, chapters) {
+                val q = searchQuery.trim()
+                if (q.length < 1) {
+                    emptyList()
+                } else {
+                    val found = mutableListOf<SearchHit>()
+                    for (ch in chapters) {
+                        if (found.size >= 80) break
+                        val body = LegadoTxtTocEngine.sliceChapterText(fullText, ch)
+                        var idx = body.indexOf(q, ignoreCase = true)
+                        while (idx >= 0 && found.size < 80) {
+                            val start = (idx - 16).coerceAtLeast(0)
+                            val end = (idx + q.length + 28).coerceAtMost(body.length)
+                            val snippet = body.substring(start, end).replace('\n', ' ')
+                            found += SearchHit(
+                                chapterIndex = ch.index,
+                                chapterTitle = ch.title,
+                                charOffsetInChapter = idx,
+                                snippet = snippet,
+                            )
+                            idx = body.indexOf(q, startIndex = idx + q.length, ignoreCase = true)
+                        }
+                    }
+                    found
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(if (isLandscape16x9) 0.78f else 0.66f),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MiuixTheme.colorScheme.surfaceContainer)
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                ) {
+                    Icon(
+                        imageVector = MiuixReaderIcons.Search,
+                        contentDescription = null,
+                        tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "输入关键词检索全书正文...",
+                                fontSize = 14.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                fontSize = 14.sp,
+                                color = MiuixTheme.colorScheme.onSurface,
+                            ),
+                            cursorBrush = SolidColor(MiuixTheme.colorScheme.primary),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = if (searchQuery.isBlank()) "支持中文/英文全书定位跳转" else "共找到 ${hits.size} 处匹配",
+                    fontSize = 12.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    contentPadding = PaddingValues(bottom = navBarBottomDp + 24.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                ) {
+                    items(hits) { hit ->
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .hyperOsPressScale(pressedScale = 0.98f, hapticOnTap = true) {
+                                    currentChapterIdx = hit.chapterIndex
+                                    targetCharOffsetOnLoad = hit.charOffsetInChapter
+                                    showSearchSheet = false
+                                    showHud = false
+                                },
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp)) {
+                                Text(
+                                    text = hit.chapterTitle,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MiuixTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = "...${hit.snippet}...",
+                                    fontSize = 13.sp,
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Full-Height TOC OverlayBottomSheet
         OverlayBottomSheet(
             show = showTocSheet,
             title = "目录 · 共 ${chapters.size} 章",
@@ -1210,6 +1581,7 @@ fun TxtReaderScreen(
                                 else Color.Transparent,
                             )
                             .clickable {
+                                PlatformBridge.hapticLight()
                                 currentChapterIdx = chapter.index
                                 currentPageInChapter = 0
                                 showTocSheet = false
@@ -1237,6 +1609,44 @@ fun TxtReaderScreen(
 }
 
 @Composable
+private fun ReaderIconCircleButton(
+    icon: ImageVector,
+    contentDescription: String,
+    tint: Color,
+    enabled: Boolean = true,
+    highlighted: Boolean = false,
+    size: androidx.compose.ui.unit.Dp = 44.dp,
+    iconSize: androidx.compose.ui.unit.Dp = 21.dp,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        highlighted -> MiuixTheme.colorScheme.primary.copy(alpha = 0.16f)
+        else -> tint.copy(alpha = 0.08f)
+    }
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(bg)
+            .then(
+                if (enabled) {
+                    Modifier.hyperOsPressScale(pressedScale = 0.88f, hapticOnTap = true, onClick = onClick)
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = if (enabled) tint else tint.copy(alpha = 0.30f),
+            modifier = Modifier.size(iconSize),
+        )
+    }
+}
+
+@Composable
 private fun BookPageSheetContent(
     bookName: String,
     page: PaginatedPage,
@@ -1246,7 +1656,6 @@ private fun BookPageSheetContent(
     horizontalPadDp: Float,
 ) {
     val palette = settings.palette
-    // Inner content respects status bar & bottom safe area, while parent sheet fills y = 0..height!
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1276,8 +1685,10 @@ private fun BookPageSheetContent(
                     lineHeight = (settings.fontSizeSp + 9f).sp,
                     fontWeight = FontWeight.Bold,
                     color = palette.textColor,
+                    textAlign = if (settings.titleCentered) TextAlign.Center else TextAlign.Start,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(modifier = Modifier.height(14.dp))
             }
@@ -1364,29 +1775,6 @@ private fun ChapterNavChip(
             text = label,
             fontSize = 13.sp,
             color = if (enabled) palette.textColor else palette.secondaryText.copy(alpha = 0.5f),
-        )
-    }
-}
-
-@Composable
-private fun HudButton(
-    label: String,
-    enabled: Boolean = true,
-    textColor: Color,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
-            .background(textColor.copy(alpha = 0.08f))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 7.dp),
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = if (enabled) textColor else textColor.copy(alpha = 0.35f),
         )
     }
 }
