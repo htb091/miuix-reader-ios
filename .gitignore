@@ -1,0 +1,12 @@
+.gradle/
+.idea/
+.kotlin/
+build/
+dist/
+local.properties
+*.xcarchive
+*.ipa
+*.tipa
+iosApp/iosApp.xcodeproj/
+iosApp/DerivedData/
+.DS_Store

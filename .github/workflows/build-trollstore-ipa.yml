@@ -1,0 +1,90 @@
+name: Build iOS 16 TrollStore IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+jobs:
+  build-trollstore-ipa:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Cache Kotlin/Native Konan toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.konan
+          key: konan-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml') }}
+          restore-keys: |
+            konan-${{ runner.os }}-
+
+      - name: Build KMP static Release Framework (iosArm64)
+        run: gradle :shared:linkReleaseFrameworkIosArm64 --stacktrace
+
+      - name: Install XcodeGen and generate Xcode project
+        run: |
+          brew install xcodegen
+          cd iosApp
+          xcodegen generate
+
+      - name: Archive unsigned iOS 16 app
+        run: |
+          xcodebuild archive \
+            -project iosApp/MiuixReader.xcodeproj \
+            -scheme MiuixReader \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/MiuixReader.xcarchive \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            ENABLE_BITCODE=NO
+
+      - name: Package TrollStore IPA and TIPA
+        run: |
+          mkdir -p build/Payload dist
+          cp -R build/MiuixReader.xcarchive/Products/Applications/MiuixReader.app build/Payload/
+
+          # Strip any lingering signature metadata so TrollStore CoreTrust bypass applies cleanly
+          find build/Payload -name "_CodeSignature" -exec rm -rf {} +
+          find build/Payload -name "*.mobileprovision" -exec rm -f {} +
+
+          cd build
+          zip -qry ../dist/MiuixReader-SE3-iOS16.ipa Payload
+          cp ../dist/MiuixReader-SE3-iOS16.ipa ../dist/MiuixReader-SE3-iOS16.tipa
+
+      - name: Upload IPA and TIPA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MiuixReader-SE3-iOS16-TrollStore
+          path: dist/*
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
