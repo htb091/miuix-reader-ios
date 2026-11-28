@@ -201,11 +201,53 @@ fun SettingsScreen(
                 Column {
                     SwitchPreference(
                         title = "Miuix 柔光毛玻璃与顶栏模糊渐变",
-                        summary = "启用真实 Metal 渐进高斯模糊与 3D 玻璃高光边缘",
+                        summary = "启用真实 Metal 渐进高斯模糊与左上—右下对角 3D 高光",
                         checked = settings.enableSoftGlowBlur,
                         onCheckedChange = {
                             onUpdateSettings(settings.copy(enableSoftGlowBlur = it))
                         },
+                    )
+                    SliderPreference(
+                        value = settings.glassOpacity,
+                        onValueChange = {
+                            onUpdateSettings(settings.copy(glassOpacity = (it * 100f).roundToInt() / 100f))
+                        },
+                        title = "全局高级材质不透明度",
+                        summary = "调节顶栏、底栏、按钮与阅读 HUD 透明度（不含列表弹窗）",
+                        valueText = "${(settings.glassOpacity * 100).roundToInt()}%",
+                        valueRange = 0.15f..0.90f,
+                        enabled = settings.enableSoftGlowBlur,
+                    )
+                    SliderPreference(
+                        value = settings.glassBlurRadiusDp,
+                        onValueChange = {
+                            onUpdateSettings(settings.copy(glassBlurRadiusDp = it.roundToInt().toFloat()))
+                        },
+                        title = "全局高级材质模糊半径",
+                        summary = "调节全局背景模糊强度（不含列表弹窗）",
+                        valueText = "${settings.glassBlurRadiusDp.roundToInt()} dp",
+                        valueRange = 8f..48f,
+                        enabled = settings.enableSoftGlowBlur,
+                    )
+                    SliderPreference(
+                        value = settings.glassHighlightAngleDeg,
+                        onValueChange = {
+                            onUpdateSettings(settings.copy(glassHighlightAngleDeg = (it / 5f).roundToInt() * 5f))
+                        },
+                        title = "材质高光角度",
+                        summary = "默认 45° 为 Miuix 左上—右下对角双峰高光",
+                        valueText = "${settings.glassHighlightAngleDeg.roundToInt()}°",
+                        valueRange = 0f..180f,
+                    )
+                    SliderPreference(
+                        value = settings.glassHighlightWidthDp,
+                        onValueChange = {
+                            onUpdateSettings(settings.copy(glassHighlightWidthDp = (it * 10f).roundToInt() / 10f))
+                        },
+                        title = "材质高光粗细",
+                        summary = "调节玻璃边缘镜面高光描边宽度",
+                        valueText = "${settings.glassHighlightWidthDp} dp",
+                        valueRange = 0.4f..2.4f,
                     )
                     SwitchPreference(
                         title = "跟随系统深色模式",
@@ -287,7 +329,6 @@ fun SettingsScreen(
                         summary = "参考 HapeLee/legado-with-MD3 默认 22%",
                         valueText = "${(settings.parallaxFraction * 100).roundToInt()}%",
                         valueRange = 0.10f..0.45f,
-                        sliderHeight = 18.dp,
                     )
                 }
             }
@@ -331,14 +372,14 @@ fun SettingsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Miuix Reader · iOS 16 (v0.5.0 澎湃质感版)",
+                        text = "Miuix Reader · iOS 16 (v0.6.0 精雕动效版)",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MiuixTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "HyperOS 书籍开关非线性遮罩动效、无压暗玻璃弹窗边缘阴影、全维度精细排版与阅读真毛玻璃 HUD，专为 iPhone SE 3 深度调校。",
+                        text = "原版 Miuix 纵向展开玻璃弹窗、左上—右下双峰高光与全局材质自定义、60fps 异步书籍开关回弹遮罩，专为 iPhone SE 3 深度打磨。",
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )

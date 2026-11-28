@@ -100,15 +100,19 @@ import io.miuixreader.ui.miuix.hyperOsPressScale
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
 import io.miuixreader.ui.theme.ReaderSettings
 import io.miuixreader.ui.theme.ReadingPalette
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.layout.BottomSheetDefaults
 import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
+import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import kotlin.math.abs
@@ -138,29 +142,58 @@ fun TxtReaderScreen(
     onProgressChanged: (chapterIndex: Int, charOffset: Int, chapterTitle: String, totalChapters: Int) -> Unit,
     onBack: () -> Unit,
 ) {
-    val fullText = remember(book.id, book.filePath) {
-        when {
-            book.sampleContent != null -> book.sampleContent
-            book.format == BookFormat.TXT && book.filePath != null ->
-                PlatformBridge.readTxtFile(book.filePath)
-                    ?: "无法解码该 TXT 文件，请确认文件存在且编码受支持。"
-            else ->
-                "当前文件格式为 ${book.format.badge}。\n\nM3 阶段将接入开源引擎 Readium Swift Toolkit 原生渲染 EPUB / PDF。"
-        }
-    }
-
     var selectedRuleId by remember(book.id) { mutableStateOf(book.tocRuleId) }
-    val parseResult = remember(fullText, selectedRuleId) {
-        LegadoTxtTocEngine.splitChapters(fullText, preferredRuleId = selectedRuleId)
+
+    // Load local disk TXT files and run Legado chapter regex off the main thread so the HyperOS
+    // book open mask animation renders smoothly at 60fps from frame 0 with zero main-thread hitch!
+    var fullText by remember(book.id, book.filePath) {
+        mutableStateOf(book.sampleContent ?: "")
     }
-    val chapters = parseResult.chapters
+    var parseResult by remember(book.id, book.filePath) {
+        mutableStateOf(
+            if (book.sampleContent != null) {
+                LegadoTxtTocEngine.splitChapters(book.sampleContent, preferredRuleId = book.tocRuleId)
+            } else {
+                null
+            },
+        )
+    }
+    var isLoadingBook by remember(book.id, book.filePath) {
+        mutableStateOf(book.sampleContent == null)
+    }
 
     var currentChapterIdx by remember(book.id) {
-        mutableIntStateOf(book.durChapterIndex.coerceIn(0, (chapters.size - 1).coerceAtLeast(0)))
+        mutableIntStateOf(book.durChapterIndex.coerceAtLeast(0))
     }
     var currentPageInChapter by remember(book.id) { mutableIntStateOf(0) }
     var targetCharOffsetOnLoad by remember(book.id) { mutableStateOf<Int?>(book.durChapterPos) }
     var jumpToLastPageOnChapterChange by remember(book.id) { mutableStateOf(false) }
+
+    LaunchedEffect(book.id, book.filePath, selectedRuleId) {
+        val textToParse = if (fullText.isNotEmpty()) {
+            fullText
+        } else {
+            withContext(Dispatchers.Default) {
+                when {
+                    book.sampleContent != null -> book.sampleContent
+                    book.format == BookFormat.TXT && book.filePath != null ->
+                        PlatformBridge.readTxtFile(book.filePath)
+                            ?: "无法解码该 TXT 文件，请确认文件存在且编码受支持。"
+                    else ->
+                        "当前文件格式为 ${book.format.badge}。\n\nM3 阶段将接入开源引擎 Readium Swift Toolkit 原生渲染 EPUB / PDF。"
+                }
+            }
+        }
+        val parsed = withContext(Dispatchers.Default) {
+            LegadoTxtTocEngine.splitChapters(textToParse, preferredRuleId = selectedRuleId)
+        }
+        fullText = textToParse
+        parseResult = parsed
+        currentChapterIdx = currentChapterIdx.coerceIn(0, (parsed.chapters.size - 1).coerceAtLeast(0))
+        isLoadingBook = false
+    }
+
+    val chapters = parseResult?.chapters.orEmpty()
 
     var showHud by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
@@ -176,7 +209,6 @@ fun TxtReaderScreen(
 
     val palette = settings.palette
 
-    // Sync iOS 16 status bar text color (white icons on dark themes, dark icons on light themes)
     LaunchedEffect(palette.isDark) {
         PlatformBridge.updateStatusBarStyle(darkIcons = !palette.isDark)
     }
@@ -205,14 +237,12 @@ fun TxtReaderScreen(
     val settleAnim = remember { Animatable(0f) }
 
     // Capture real Metal GPU backdrop ONLY when HUD / AutoPage pill is visible & NOT actively dragging!
-    // Keeps 60fps page turning 100% free of offscreen blur capture while giving Reader HUD true frosted glass!
     val needsReaderBlur = showHud || autoPageRunning
     var hudBackdropActive by remember { mutableStateOf(false) }
     LaunchedEffect(needsReaderBlur) {
         if (needsReaderBlur) {
             hudBackdropActive = true
         } else {
-            // Keep backdrop alive briefly while HUD slides out so blur doesn't snap off mid-exit
             delay(220)
             hudBackdropActive = false
         }
@@ -231,7 +261,6 @@ fun TxtReaderScreen(
         val statusBarTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
         val navBarBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
-        // Reader Reading Canvas wrapped in conditional layerBackdrop (opaque background INSIDE layerBackdrop!)
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
@@ -294,13 +323,13 @@ fun TxtReaderScreen(
                 }
             }
 
-            val currentPages = remember(chapterCache, currentChapterIdx) {
+            val currentPages = remember(chapterCache, currentChapterIdx, chapters.size) {
                 getChapterPages(currentChapterIdx)
             }
-            val prevChapterLastPage = remember(chapterCache, currentChapterIdx) {
+            val prevChapterLastPage = remember(chapterCache, currentChapterIdx, chapters.size) {
                 if (currentChapterIdx > 0) getChapterPages(currentChapterIdx - 1).lastOrNull() else null
             }
-            val nextChapterFirstPage = remember(chapterCache, currentChapterIdx) {
+            val nextChapterFirstPage = remember(chapterCache, currentChapterIdx, chapters.size) {
                 if (currentChapterIdx < chapters.lastIndex) getChapterPages(currentChapterIdx + 1).firstOrNull() else null
             }
 
@@ -340,14 +369,16 @@ fun TxtReaderScreen(
                 nextChapterFirstPage
             }
 
-            LaunchedEffect(currentChapterIdx, safePageIdx, currentPage?.startCharOffset, chapters.size) {
-                val chTitle = chapters.getOrNull(currentChapterIdx)?.title ?: ""
-                onProgressChanged(
-                    currentChapterIdx,
-                    currentPage?.startCharOffset ?: 0,
-                    chTitle,
-                    chapters.size,
-                )
+            LaunchedEffect(isLoadingBook, currentChapterIdx, safePageIdx, currentPage?.startCharOffset, chapters.size) {
+                if (!isLoadingBook && chapters.isNotEmpty() && currentPage != null) {
+                    val chTitle = chapters.getOrNull(currentChapterIdx)?.title ?: ""
+                    onProgressChanged(
+                        currentChapterIdx,
+                        currentPage.startCharOffset,
+                        chTitle,
+                        chapters.size,
+                    )
+                }
             }
 
             fun commitTurn(direction: ReaderTurnDirection) {
@@ -416,7 +447,6 @@ fun TxtReaderScreen(
                 }
             }
 
-            // Live Auto-Page Turn loop
             LaunchedEffect(
                 autoPageRunning,
                 settings.autoPageIntervalSec,
@@ -435,7 +465,25 @@ fun TxtReaderScreen(
                 }
             }
 
-            if (settings.transitionMode == ReaderTransitionMode.SCROLL) {
+            if (isLoadingBook) {
+                // Clean paper surface while async disk read completes (~15-40ms) — zero main-thread hitch!
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing),
+                ) {
+                    Text(
+                        text = book.name,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = palette.secondaryText.copy(alpha = 0.7f),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 32.dp),
+                    )
+                }
+            } else if (settings.transitionMode == ReaderTransitionMode.SCROLL) {
                 val scrollState = rememberScrollState()
                 LaunchedEffect(currentChapterIdx) { scrollState.scrollTo(0) }
                 val ch = chapters.getOrNull(currentChapterIdx)
@@ -867,7 +915,6 @@ fun TxtReaderScreen(
                 }
             }
 
-            // Optional eye-care warm soft-glow overlay inside backdrop so HUD blurs warm tint accurately too
             if (settings.warmGlowOverlayAlpha > 0.005f) {
                 Box(
                     modifier = Modifier
@@ -877,7 +924,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Subtle live indicator pill when Auto-Page is active and HUD is hidden (with Real Glass Blur)
+        // Auto-Page live pill (follows global Glass Opacity, Blur Radius & Diagonal Highlight)
         AnimatedVisibility(
             visible = autoPageRunning && !showHud,
             enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.85f),
@@ -895,7 +942,6 @@ fun TxtReaderScreen(
                         shape = RoundedCornerShape(16.dp),
                         isDark = palette.isDark,
                         tintColor = if (palette.isDark) Color(0xFF24262E) else Color(0xFFFAFAFC),
-                        blurRadius = 20f,
                         blurEnabled = settings.enableSoftGlowBlur,
                         elevation = 8.dp,
                         highlightSize = GlassHighlightSize.SMALL,
@@ -921,7 +967,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Separated Miuix Top HUD with REAL Metal Frosted Glass Blur + 3D Highlight Rim
+        // Separated Miuix Top HUD with REAL Metal Frosted Glass Blur + Diagonal Top-Left <-> Bottom-Right Highlight
         AnimatedVisibility(
             visible = showHud,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
@@ -943,13 +989,13 @@ fun TxtReaderScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp),
             ) {
-                // Detached Miuix circular back control with Real Glass Blur & Highlight
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .size(44.dp)
                         .hyperOsPressScale(pressedScale = 0.90f, hapticOnTap = true) {
                             autoPageRunning = false
+                            showHud = false
                             onBack()
                         }
                         .miuixSoftGlowSurface(
@@ -957,15 +1003,9 @@ fun TxtReaderScreen(
                             shape = CircleShape,
                             isDark = palette.isDark,
                             tintColor = hudBg,
-                            blurRadius = 22f,
                             blurEnabled = settings.enableSoftGlowBlur,
                             elevation = 10.dp,
                             highlightSize = GlassHighlightSize.SMALL,
-                            tintAlphaOverride = if (activeHudBackdrop != null) {
-                                if (palette.isDark) 0.42f else 0.48f
-                            } else {
-                                null
-                            },
                         ),
                 ) {
                     Icon(
@@ -976,7 +1016,6 @@ fun TxtReaderScreen(
                     )
                 }
 
-                // Detached Miuix capsule showing Book Title (large) + Chapter Title (small) with Real Glass Blur
                 Column(
                     verticalArrangement = Arrangement.Center,
                     modifier = Modifier
@@ -987,15 +1026,9 @@ fun TxtReaderScreen(
                             shape = RoundedCornerShape(22.dp),
                             isDark = palette.isDark,
                             tintColor = hudBg,
-                            blurRadius = 22f,
                             blurEnabled = settings.enableSoftGlowBlur,
                             elevation = 10.dp,
                             highlightSize = GlassHighlightSize.MIDDLE,
-                            tintAlphaOverride = if (activeHudBackdrop != null) {
-                                if (palette.isDark) 0.42f else 0.48f
-                            } else {
-                                null
-                            },
                         )
                         .padding(horizontal = 16.dp),
                 ) {
@@ -1018,7 +1051,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Clean 4-Icon Bottom Floating HUD Bar with REAL Metal Frosted Glass Blur + 3D Highlight
+        // Clean 4-Icon Bottom Floating HUD Bar with FULL-SIZE Miuix Chapter Progress Slider & Real Glass Blur
         AnimatedVisibility(
             visible = showHud && !showTocSheet && !showSettingsSheet && !showSearchSheet,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
@@ -1044,18 +1077,13 @@ fun TxtReaderScreen(
                         shape = RoundedCornerShape(24.dp),
                         isDark = palette.isDark,
                         tintColor = hudBg,
-                        blurRadius = 24f,
                         blurEnabled = settings.enableSoftGlowBlur,
                         elevation = 14.dp,
                         highlightSize = GlassHighlightSize.BIG,
-                        tintAlphaOverride = if (activeHudBackdrop != null) {
-                            if (palette.isDark) 0.44f else 0.50f
-                        } else {
-                            null
-                        },
                     )
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
+                // Restored original full-size Miuix chapter progress Slider!
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1066,8 +1094,8 @@ fun TxtReaderScreen(
                         contentDescription = "上一章",
                         enabled = currentChapterIdx > 0,
                         tint = hudText,
-                        size = 32.dp,
-                        iconSize = 16.dp,
+                        size = 34.dp,
+                        iconSize = 17.dp,
                     ) {
                         if (currentChapterIdx > 0) {
                             currentChapterIdx--
@@ -1087,7 +1115,6 @@ fun TxtReaderScreen(
                                 }
                             },
                             valueRange = 0f..maxRange,
-                            height = 18.dp,
                         )
                     }
                     ReaderIconCircleButton(
@@ -1095,8 +1122,8 @@ fun TxtReaderScreen(
                         contentDescription = "下一章",
                         enabled = currentChapterIdx < chapters.lastIndex,
                         tint = hudText,
-                        size = 32.dp,
-                        iconSize = 16.dp,
+                        size = 34.dp,
+                        iconSize = 17.dp,
                     ) {
                         if (currentChapterIdx < chapters.lastIndex) {
                             currentChapterIdx++
@@ -1105,7 +1132,7 @@ fun TxtReaderScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Row(
                     horizontalArrangement = Arrangement.SpaceEvenly,
@@ -1143,7 +1170,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Legado-Style Unified Reader Settings Sheet (Compact SE 3 Sliders + Full Individual Spacing + Glass Popups)
+        // Breathable Reader Settings Sheet: Seamless BottomSheet background + Full-Size Miuix Sliders + Glass Popups
         OverlayBottomSheet(
             show = showSettingsSheet,
             title = "阅读设置",
@@ -1154,14 +1181,16 @@ fun TxtReaderScreen(
             val settingsTabs = listOf("主题", "排版", "翻页", "分章")
             val pagerState = rememberPagerState(initialPage = 0, pageCount = { settingsTabs.size })
             val sheetBackdrop = rememberLayerBackdrop()
+            val sheetBgColor = BottomSheetDefaults.backgroundColor()
 
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(if (isLandscape16x9) 0.80f else 0.66f)
+                    .fillMaxHeight(if (isLandscape16x9) 0.82f else 0.72f)
+                    // Match OverlayBottomSheet's exact backgroundColor so ZERO black cutout seam appears!
                     .layerBackdrop(sheetBackdrop)
-                    .background(MiuixTheme.colorScheme.surface)
-                    .padding(bottom = navBarBottomDp + 10.dp),
+                    .background(sheetBgColor)
+                    .padding(bottom = navBarBottomDp + 12.dp),
             ) {
                 MiuixSegmentedTabs(
                     tabs = settingsTabs,
@@ -1174,30 +1203,29 @@ fun TxtReaderScreen(
                             )
                         }
                     },
-                    height = 38.dp,
+                    height = 40.dp,
                 )
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
                 HorizontalPager(
                     state = pagerState,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) { page ->
                     Column(
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
-                            .padding(bottom = 14.dp),
+                            .padding(bottom = 18.dp),
                     ) {
                         when (page) {
                             0 -> {
-                                // Tab 0: Theme & Eye-Care
+                                // Tab 0: Theme & Eye-Care (Full-Size Sliders & Breathable Spacing)
                                 Card(modifier = Modifier.fillMaxWidth()) {
                                     SwitchPreference(
                                         title = "夜间阅读模式",
-                                        summary = if (palette.isDark) "暗色纸张（状态栏已反白）" else "一键切换暗夜深灰纸张",
+                                        summary = if (palette.isDark) "当前为暗色纸张（状态栏已自动反白）" else "一键切换至暗夜深灰纸张",
                                         checked = palette.isDark,
-                                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                         onCheckedChange = { dark ->
                                             PlatformBridge.hapticLight()
                                             onUpdateSettings(
@@ -1210,14 +1238,14 @@ fun TxtReaderScreen(
                                 }
 
                                 Card(modifier = Modifier.fillMaxWidth()) {
-                                    Column(modifier = Modifier.padding(12.dp)) {
+                                    Column(modifier = Modifier.padding(16.dp)) {
                                         Text(
                                             text = "主题预设（纸张与文字配色）",
-                                            fontSize = 13.sp,
+                                            fontSize = 14.sp,
                                             fontWeight = FontWeight.Medium,
                                             color = MiuixTheme.colorScheme.onSurface,
                                         )
-                                        Spacer(modifier = Modifier.height(10.dp))
+                                        Spacer(modifier = Modifier.height(12.dp))
                                         Row(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             modifier = Modifier.fillMaxWidth(),
@@ -1236,8 +1264,8 @@ fun TxtReaderScreen(
                                                         contentAlignment = Alignment.Center,
                                                         modifier = Modifier
                                                             .fillMaxWidth()
-                                                            .height(40.dp)
-                                                            .clip(RoundedCornerShape(11.dp))
+                                                            .height(44.dp)
+                                                            .clip(RoundedCornerShape(12.dp))
                                                             .background(option.background)
                                                             .border(
                                                                 width = if (selected) 2.2.dp else 1.dp,
@@ -1246,17 +1274,17 @@ fun TxtReaderScreen(
                                                                 } else {
                                                                     MiuixTheme.colorScheme.outline
                                                                 },
-                                                                shape = RoundedCornerShape(11.dp),
+                                                                shape = RoundedCornerShape(12.dp),
                                                             ),
                                                     ) {
                                                         Text(
                                                             text = "Aa",
-                                                            fontSize = 14.sp,
+                                                            fontSize = 15.sp,
                                                             fontWeight = FontWeight.SemiBold,
                                                             color = option.textColor,
                                                         )
                                                     }
-                                                    Spacer(modifier = Modifier.height(3.dp))
+                                                    Spacer(modifier = Modifier.height(5.dp))
                                                     Text(
                                                         text = option.displayName.take(2),
                                                         fontSize = 11.sp,
@@ -1275,20 +1303,19 @@ fun TxtReaderScreen(
 
                                 Card(modifier = Modifier.fillMaxWidth()) {
                                     Column {
-                                        CompactReaderSlider(
-                                            title = "护眼暖色柔光",
-                                            valueText = "${(settings.warmGlowOverlayAlpha * 100 / 0.28f).roundToInt()}%",
+                                        SliderPreference(
                                             value = settings.warmGlowOverlayAlpha,
-                                            valueRange = 0f..0.28f,
                                             onValueChange = {
                                                 onUpdateSettings(settings.copy(warmGlowOverlayAlpha = it))
                                             },
+                                            title = "护眼柔光暖色滤镜",
+                                            valueText = "${(settings.warmGlowOverlayAlpha * 100 / 0.28f).roundToInt()}%",
+                                            valueRange = 0f..0.28f,
                                         )
                                         SwitchPreference(
-                                            title = "显示页眉与页脚",
+                                            title = "显示页眉与页脚状态信息",
                                             summary = "展示章节名、页码与全书百分比",
                                             checked = settings.showHeaderFooter,
-                                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                             onCheckedChange = { onUpdateSettings(settings.copy(showHeaderFooter = it)) },
                                         )
                                     }
@@ -1296,17 +1323,17 @@ fun TxtReaderScreen(
                             }
 
                             1 -> {
-                                // Tab 1: SE 3 Compact Typography Layout with Full Individual Controls
+                                // Tab 1: Breathable Typography Layout with Full-Size Miuix Sliders & All Spacing Controls
                                 Card(modifier = Modifier.fillMaxWidth()) {
-                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                        CompactReaderSlider(
-                                            title = "正文字号",
-                                            valueText = "${settings.fontSizeSp} sp",
+                                    Column {
+                                        SliderPreference(
                                             value = settings.fontSizeSp,
-                                            valueRange = 13f..26f,
                                             onValueChange = {
                                                 onUpdateSettings(settings.copy(fontSizeSp = (it * 2f).roundToInt() / 2f))
                                             },
+                                            title = "正文字号",
+                                            valueText = "${settings.fontSizeSp} sp",
+                                            valueRange = 13f..26f,
                                         )
                                         MiuixGlassDropdownPreference(
                                             title = "正文字重",
@@ -1314,40 +1341,41 @@ fun TxtReaderScreen(
                                             selectedIndex = settings.fontWeightIndex.coerceIn(0, 3),
                                             backdrop = sheetBackdrop,
                                             blurEnabled = settings.enableSoftGlowBlur,
-                                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
                                             onSelectedIndexChange = { idx ->
                                                 onUpdateSettings(
                                                     settings.copy(fontWeightIndex = idx, boldText = idx >= 2),
                                                 )
                                             },
                                         )
-                                        CompactReaderSlider(
-                                            title = "字距",
-                                            valueText = "${settings.letterSpacingSp} sp",
+                                    }
+                                }
+
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column {
+                                        SliderPreference(
                                             value = settings.letterSpacingSp,
-                                            valueRange = 0f..3.0f,
                                             onValueChange = {
                                                 onUpdateSettings(
                                                     settings.copy(letterSpacingSp = (it * 10f).roundToInt() / 10f),
                                                 )
                                             },
+                                            title = "字距",
+                                            valueText = "${settings.letterSpacingSp} sp",
+                                            valueRange = 0f..3.0f,
                                         )
-                                        CompactReaderSlider(
-                                            title = "行距",
-                                            valueText = "${(settings.lineHeightMultiplier * 100).roundToInt()}%",
+                                        SliderPreference(
                                             value = settings.lineHeightMultiplier,
-                                            valueRange = 1.20f..2.30f,
                                             onValueChange = {
                                                 onUpdateSettings(
                                                     settings.copy(lineHeightMultiplier = (it * 20f).roundToInt() / 20f),
                                                 )
                                             },
+                                            title = "行距",
+                                            valueText = "${(settings.lineHeightMultiplier * 100).roundToInt()}%",
+                                            valueRange = 1.20f..2.30f,
                                         )
-                                        CompactReaderSlider(
-                                            title = "段间距",
-                                            valueText = "${settings.paragraphSpacingDp.roundToInt()} dp",
+                                        SliderPreference(
                                             value = settings.paragraphSpacingDp,
-                                            valueRange = 0f..28f,
                                             onValueChange = {
                                                 val v = it.roundToInt().toFloat()
                                                 onUpdateSettings(
@@ -1357,54 +1385,59 @@ fun TxtReaderScreen(
                                                     ),
                                                 )
                                             },
+                                            title = "段间距",
+                                            valueText = "${settings.paragraphSpacingDp.roundToInt()} dp",
+                                            valueRange = 0f..28f,
                                         )
                                     }
                                 }
 
-                                // Paired 2-column slim margin sliders tailored for SE 3's compact 4.7" display
                                 Card(modifier = Modifier.fillMaxWidth()) {
-                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                        CompactDualSliderRow(
-                                            leftTitle = "左边距",
-                                            leftValueText = "${settings.leftPaddingDp.roundToInt()} dp",
-                                            leftValue = settings.leftPaddingDp,
-                                            leftRange = 6f..40f,
-                                            onLeftChange = {
+                                    Column {
+                                        SliderPreference(
+                                            value = settings.leftPaddingDp,
+                                            onValueChange = {
                                                 val v = it.roundToInt().toFloat()
                                                 onUpdateSettings(settings.copy(leftPaddingDp = v, horizontalPaddingDp = v))
                                             },
-                                            rightTitle = "右边距",
-                                            rightValueText = "${settings.rightPaddingDp.roundToInt()} dp",
-                                            rightValue = settings.rightPaddingDp,
-                                            rightRange = 6f..40f,
-                                            onRightChange = {
+                                            title = "左边距",
+                                            valueText = "${settings.leftPaddingDp.roundToInt()} dp",
+                                            valueRange = 6f..40f,
+                                        )
+                                        SliderPreference(
+                                            value = settings.rightPaddingDp,
+                                            onValueChange = {
                                                 onUpdateSettings(settings.copy(rightPaddingDp = it.roundToInt().toFloat()))
                                             },
+                                            title = "右边距",
+                                            valueText = "${settings.rightPaddingDp.roundToInt()} dp",
+                                            valueRange = 6f..40f,
                                         )
-                                        CompactDualSliderRow(
-                                            leftTitle = "上边距",
-                                            leftValueText = "${settings.topPaddingDp.roundToInt()} dp",
-                                            leftValue = settings.topPaddingDp,
-                                            leftRange = 2f..36f,
-                                            onLeftChange = {
+                                        SliderPreference(
+                                            value = settings.topPaddingDp,
+                                            onValueChange = {
                                                 val v = it.roundToInt().toFloat()
                                                 onUpdateSettings(settings.copy(topPaddingDp = v, verticalPaddingDp = v))
                                             },
-                                            rightTitle = "下边距",
-                                            rightValueText = "${settings.bottomPaddingDp.roundToInt()} dp",
-                                            rightValue = settings.bottomPaddingDp,
-                                            rightRange = 2f..36f,
-                                            onRightChange = {
+                                            title = "上边距",
+                                            valueText = "${settings.topPaddingDp.roundToInt()} dp",
+                                            valueRange = 2f..36f,
+                                        )
+                                        SliderPreference(
+                                            value = settings.bottomPaddingDp,
+                                            onValueChange = {
                                                 onUpdateSettings(settings.copy(bottomPaddingDp = it.roundToInt().toFloat()))
                                             },
+                                            title = "下边距",
+                                            valueText = "${settings.bottomPaddingDp.roundToInt()} dp",
+                                            valueRange = 2f..36f,
                                         )
                                     }
                                 }
 
-                                // First-line indent selector (0..4 full-width spaces) + Title alignment
                                 Card(modifier = Modifier.fillMaxWidth()) {
                                     Column {
-                                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                                             Row(
                                                 horizontalArrangement = Arrangement.SpaceBetween,
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -1412,17 +1445,17 @@ fun TxtReaderScreen(
                                             ) {
                                                 Text(
                                                     text = "首行缩进",
-                                                    fontSize = 13.sp,
+                                                    fontSize = 15.sp,
                                                     fontWeight = FontWeight.Medium,
                                                     color = MiuixTheme.colorScheme.onSurface,
                                                 )
                                                 Text(
                                                     text = if (settings.firstLineIndentSpaces == 0) "关闭" else "${settings.firstLineIndentSpaces} 格全角",
-                                                    fontSize = 12.sp,
+                                                    fontSize = 13.sp,
                                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                                 )
                                             }
-                                            Spacer(modifier = Modifier.height(7.dp))
+                                            Spacer(modifier = Modifier.height(10.dp))
                                             MiuixSegmentedTabs(
                                                 tabs = listOf("无", "1格", "2格", "3格", "4格"),
                                                 selectedIndex = settings.firstLineIndentSpaces.coerceIn(0, 4),
@@ -1434,13 +1467,13 @@ fun TxtReaderScreen(
                                                         ),
                                                     )
                                                 },
-                                                height = 34.dp,
+                                                height = 38.dp,
                                             )
                                         }
                                         SwitchPreference(
                                             title = "章节标题居中",
+                                            summary = "切换章节大标题左对齐或居中排版",
                                             checked = settings.titleCentered,
-                                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 9.dp),
                                             onCheckedChange = { onUpdateSettings(settings.copy(titleCentered = it)) },
                                         )
                                     }
@@ -1448,7 +1481,7 @@ fun TxtReaderScreen(
                             }
 
                             2 -> {
-                                // Tab 2: Page Transition & Auto-Page
+                                // Tab 2: Page Transition & Auto-Page (Full-Size Miuix Sliders)
                                 Card(modifier = Modifier.fillMaxWidth()) {
                                     Column {
                                         MiuixGlassDropdownPreference(
@@ -1458,7 +1491,6 @@ fun TxtReaderScreen(
                                             selectedIndex = ReaderTransitionMode.entries.indexOf(settings.transitionMode),
                                             backdrop = sheetBackdrop,
                                             blurEnabled = settings.enableSoftGlowBlur,
-                                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                             onSelectedIndexChange = { idx ->
                                                 onUpdateSettings(
                                                     settings.copy(transitionMode = ReaderTransitionMode.fromIndex(idx)),
@@ -1472,7 +1504,6 @@ fun TxtReaderScreen(
                                             selectedIndex = ReaderTapZoneMode.entries.indexOf(settings.tapZoneMode),
                                             backdrop = sheetBackdrop,
                                             blurEnabled = settings.enableSoftGlowBlur,
-                                            insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                             onSelectedIndexChange = { idx ->
                                                 onUpdateSettings(
                                                     settings.copy(tapZoneMode = ReaderTapZoneMode.fromIndex(idx)),
@@ -1482,38 +1513,40 @@ fun TxtReaderScreen(
                                     }
                                 }
                                 Card(modifier = Modifier.fillMaxWidth()) {
-                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                        CompactReaderSlider(
-                                            title = "视差底层位移比例",
-                                            valueText = "${(settings.parallaxFraction * 100).roundToInt()}%",
+                                    Column {
+                                        SliderPreference(
                                             value = settings.parallaxFraction,
-                                            valueRange = 0.10f..0.45f,
-                                            enabled = settings.transitionMode == ReaderTransitionMode.PARALLAX,
                                             onValueChange = {
                                                 onUpdateSettings(
                                                     settings.copy(parallaxFraction = (it * 100f).roundToInt() / 100f),
                                                 )
                                             },
+                                            title = "视差底层位移比例",
+                                            summary = "Legado 默认 22%，越大立体视差越明显",
+                                            valueText = "${(settings.parallaxFraction * 100).roundToInt()}%",
+                                            valueRange = 0.10f..0.45f,
+                                            enabled = settings.transitionMode == ReaderTransitionMode.PARALLAX,
                                         )
-                                        CompactReaderSlider(
-                                            title = "非线性翻页落位时长",
-                                            valueText = "${settings.pageTurnDurationMs} ms",
+                                        SliderPreference(
                                             value = settings.pageTurnDurationMs.toFloat(),
-                                            valueRange = 160f..460f,
                                             onValueChange = {
                                                 onUpdateSettings(
                                                     settings.copy(pageTurnDurationMs = (it / 10f).roundToInt() * 10),
                                                 )
                                             },
+                                            title = "非线性翻页落位时长",
+                                            valueText = "${settings.pageTurnDurationMs} ms",
+                                            valueRange = 160f..460f,
                                         )
-                                        CompactReaderSlider(
-                                            title = "自动翻页间隔",
-                                            valueText = "${settings.autoPageIntervalSec} 秒/页",
+                                        SliderPreference(
                                             value = settings.autoPageIntervalSec.toFloat(),
-                                            valueRange = 3f..25f,
                                             onValueChange = {
                                                 onUpdateSettings(settings.copy(autoPageIntervalSec = it.roundToInt()))
                                             },
+                                            title = "自动翻页间隔",
+                                            summary = "点按底栏播放图标即可开启自动视差翻页",
+                                            valueText = "${settings.autoPageIntervalSec} 秒/页",
+                                            valueRange = 3f..25f,
                                         )
                                     }
                                 }
@@ -1537,7 +1570,6 @@ fun TxtReaderScreen(
                                         selectedIndex = selectedRuleIndex,
                                         backdrop = sheetBackdrop,
                                         blurEnabled = settings.enableSoftGlowBlur,
-                                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                                         onSelectedIndexChange = { idx ->
                                             selectedRuleId = if (idx == 0) {
                                                 -1L
@@ -1550,7 +1582,7 @@ fun TxtReaderScreen(
                                     )
                                 }
                                 Card(modifier = Modifier.fillMaxWidth()) {
-                                    Column(modifier = Modifier.padding(14.dp)) {
+                                    Column(modifier = Modifier.padding(16.dp)) {
                                         Text(
                                             text = "本书信息",
                                             fontSize = 14.sp,
@@ -1749,135 +1781,6 @@ fun TxtReaderScreen(
                     }
                 }
             }
-        }
-    }
-}
-
-/**
- * Slim SE 3–optimized Miuix slider row (~46dp height instead of ~88dp default SliderPreference).
- */
-@Composable
-private fun CompactReaderSlider(
-    title: String,
-    valueText: String,
-    value: Float,
-    valueRange: ClosedFloatingPointRange<Float>,
-    enabled: Boolean = true,
-    onValueChange: (Float) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-    ) {
-        Row(
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Text(
-                text = title,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (enabled) {
-                    MiuixTheme.colorScheme.onSurface
-                } else {
-                    MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.5f)
-                },
-            )
-            Text(
-                text = valueText,
-                fontSize = 12.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-            )
-        }
-        Spacer(modifier = Modifier.height(5.dp))
-        Slider(
-            value = value.coerceIn(valueRange.start, valueRange.endInclusive),
-            onValueChange = onValueChange,
-            valueRange = valueRange,
-            enabled = enabled,
-            height = 16.dp,
-            modifier = Modifier.fillMaxWidth(),
-        )
-    }
-}
-
-/**
- * Paired two-column slim slider row for symmetric page margins (Left/Right, Top/Bottom) on SE 3.
- */
-@Composable
-private fun CompactDualSliderRow(
-    leftTitle: String,
-    leftValueText: String,
-    leftValue: Float,
-    leftRange: ClosedFloatingPointRange<Float>,
-    onLeftChange: (Float) -> Unit,
-    rightTitle: String,
-    rightValueText: String,
-    rightValue: Float,
-    rightRange: ClosedFloatingPointRange<Float>,
-    onRightChange: (Float) -> Unit,
-) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 6.dp),
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = leftTitle,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MiuixTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = leftValueText,
-                    fontSize = 11.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                )
-            }
-            Spacer(modifier = Modifier.height(5.dp))
-            Slider(
-                value = leftValue.coerceIn(leftRange.start, leftRange.endInclusive),
-                onValueChange = onLeftChange,
-                valueRange = leftRange,
-                height = 15.dp,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-
-        Column(modifier = Modifier.weight(1f)) {
-            Row(
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    text = rightTitle,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = MiuixTheme.colorScheme.onSurface,
-                )
-                Text(
-                    text = rightValueText,
-                    fontSize = 11.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                )
-            }
-            Spacer(modifier = Modifier.height(5.dp))
-            Slider(
-                value = rightValue.coerceIn(rightRange.start, rightRange.endInclusive),
-                onValueChange = onRightChange,
-                valueRange = rightRange,
-                height = 15.dp,
-                modifier = Modifier.fillMaxWidth(),
-            )
         }
     }
 }

@@ -10,6 +10,7 @@ import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.rememberTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -43,7 +45,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -57,6 +61,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
@@ -69,21 +74,24 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.fastRoundToInt
 import androidx.compose.ui.util.lerp
 import io.miuixreader.platform.PlatformBridge
 import io.miuixreader.ui.icons.MiuixReaderIcons
@@ -91,19 +99,101 @@ import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
 import top.yukonga.miuix.kmp.basic.DropdownArrowEndAction
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.ListPopupDefaults
 import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.rememberListPopupLayoutInfo
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.ProgressiveBlur
+import top.yukonga.miuix.kmp.blur.highlight.BloomStroke
 import top.yukonga.miuix.kmp.blur.highlight.Highlight
+import top.yukonga.miuix.kmp.blur.highlight.LightPosition
+import top.yukonga.miuix.kmp.blur.highlight.LightSource
 import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
 import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.MiuixPopupUtils.Companion.PopupLayout
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
+
+/**
+ * Global user-tunable Miuix Glass Appearance (applied to bars, buttons, and HUDs; NOT list popups).
+ */
+@Immutable
+data class GlassAppearanceConfig(
+    val highlightAngleDeg: Float = 45f, // 45° = Top-Left <-> Bottom-Right Miuix diagonal specular
+    val highlightWidthDp: Float = 1.0f,
+    val opacity: Float = 0.50f,
+    val blurRadiusDp: Float = 24f,
+)
+
+val LocalGlassAppearance = compositionLocalOf { GlassAppearanceConfig() }
+
+/**
+ * Builds an authentic Miuix 3D `BloomStroke` Highlight with 180°-opposed dual specular peaks
+ * (`dualPeak = true`), defaulting to Top-Left <-> Bottom-Right diagonal sweep.
+ */
+@Composable
+fun rememberDiagonalGlassHighlight(
+    isDark: Boolean,
+    angleDeg: Float = LocalGlassAppearance.current.highlightAngleDeg,
+    widthDp: Float = LocalGlassAppearance.current.highlightWidthDp,
+    intensityMultiplier: Float = 1.0f,
+): Highlight = remember(isDark, angleDeg, widthDp, intensityMultiplier) {
+    val rad = angleDeg.toDouble() * PI / 180.0
+    // In BloomStroke shader: lightDir = normalize(pos.x - 0.5, pos.y - 0.7, pos.z).
+    // At angleDeg = 45°, (-cos(45°), -sin(45°)) points directly toward Top-Left,
+    // and dualPeak=true mirrors the specular peak 180° onto Bottom-Right!
+    val lx = 0.5f - (cos(rad) * 0.46).toFloat()
+    val ly = 0.7f - (sin(rad) * 0.46).toFloat()
+    val clampedWidth = widthDp.coerceIn(0.4f, 2.6f)
+    val baseIntensity = (if (isDark) 0.82f else 0.62f) * intensityMultiplier
+    Highlight(
+        width = clampedWidth.dp,
+        alpha = 1f,
+        style = BloomStroke(
+            color = Color.White.copy(alpha = if (isDark) 0.09f else 0.06f),
+            innerBlurRadius = (clampedWidth * 2.3f).coerceIn(1.2f, 5.0f).dp,
+            primaryLight = LightSource(
+                position = LightPosition(lx, ly, -0.38f),
+                color = Color.White,
+                intensity = baseIntensity,
+            ),
+            secondaryLight = LightSource(
+                position = LightPosition(0.5f, 0.7f, -0.5f),
+                color = Color.White,
+                intensity = 0f,
+            ),
+            dualPeak = true,
+        ),
+    )
+}
+
+/**
+ * Fallback diagonal linear-gradient rim brush aligned to `angleDeg` when Metal blur is disabled.
+ */
+private fun diagonalFallbackBorderBrush(
+    isDark: Boolean,
+    angleDeg: Float,
+): Brush {
+    val peak = if (isDark) Color.White.copy(alpha = 0.34f) else Color.White.copy(alpha = 0.92f)
+    val mid = if (isDark) Color.White.copy(alpha = 0.05f) else Color.Black.copy(alpha = 0.06f)
+    val rad = angleDeg.toDouble() * PI / 180.0
+    val dx = cos(rad).toFloat()
+    val dy = sin(rad).toFloat()
+    // Offset-based gradient matching diagonal top-left <-> bottom-right at 45°
+    return Brush.linearGradient(
+        colorStops = arrayOf(
+            0.0f to peak,
+            0.48f to mid,
+            0.52f to mid,
+            1.0f to peak.copy(alpha = peak.alpha * 0.82f),
+        ),
+        start = Offset(0f, 0f),
+        end = Offset(if (dx >= 0f) 420f * dx else 420f, if (dy >= 0f) 420f * dy else 420f),
+    )
+}
 
 /**
  * Nonlinear HyperOS / Folme-inspired motion tokens for fluid iOS 16 60fps transitions.
@@ -112,12 +202,12 @@ object HyperOsMotion {
     val EaseOutQuint = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
     val PageSettleEasing = CubicBezierEasing(0.18f, 0.92f, 0.24f, 1.0f)
 
-    // Subtle, graceful HyperOS top-bar morph curve (close to natural diagonal with gentle arc)
+    // Subtle, graceful HyperOS top-bar morph curve
     val MorphArcX = CubicBezierEasing(0.30f, 0.06f, 0.28f, 1.0f)
     val MorphArcY = CubicBezierEasing(0.22f, 0.30f, 0.26f, 1.0f)
 
-    // HyperOS app open/close nonlinear curves
-    val AppLaunchPosEasing = CubicBezierEasing(0.20f, 0.90f, 0.28f, 1.0f)
+    // HyperOS app launch nonlinear curve
+    val AppLaunchPosEasing = CubicBezierEasing(0.18f, 0.88f, 0.26f, 1.0f)
 
     fun <T> softSpring() = spring<T>(
         dampingRatio = 0.84f,
@@ -129,15 +219,15 @@ object HyperOsMotion {
         stiffness = 520f,
     )
 
-    // Folme arcBounds / arcPosition springs ported from Miuix GlassMotion (damping=0.80, response=0.35s / 0.22s)
+    // Folme arcBounds / arcPosition springs ported directly from Miuix GlassMotion
     fun <T> glassPopupSize(entering: Boolean) = spring<T>(
         dampingRatio = 0.80f,
-        stiffness = if (entering) 322f else 780f,
+        stiffness = if (entering) 322f else 816f,
     )
 
     fun <T> glassPopupPosition(entering: Boolean) = spring<T>(
         dampingRatio = 0.80f,
-        stiffness = if (entering) 780f else 322f,
+        stiffness = if (entering) 816f else 322f,
     )
 }
 
@@ -172,13 +262,13 @@ fun Modifier.hyperOsPressScale(
 }
 
 /**
- * Multi-ring feathered edge gradient shadow halo (ported from Miuix GlassShadows.High / Regular).
- * Separates floating glass panels & popups from the background cleanly WITHOUT full-screen dimming!
+ * Subtle multi-ring feathered edge gradient shadow halo calibrated to Miuix `GlassShadows.Regular`
+ * (delicate depth separation without dark muddy halo or full-screen dimming).
  */
 fun Modifier.drawGlassEdgeShadow(
-    cornerRadius: Dp = 20.dp,
-    spreadRadius: Dp = 28.dp,
-    offsetY: Dp = 5.dp,
+    cornerRadius: Dp = 22.dp,
+    spreadRadius: Dp = 26.dp,
+    offsetY: Dp = 3.dp,
     isDark: Boolean = false,
     alphaMultiplier: () -> Float = { 1f },
 ): Modifier = this.drawBehind {
@@ -188,31 +278,30 @@ fun Modifier.drawGlassEdgeShadow(
     val baseRadiusPx = cornerRadius.toPx()
     val maxSpreadPx = spreadRadius.toPx()
     val shiftYPx = offsetY.toPx()
-    val peakAlpha = (if (isDark) 0.34f else 0.14f) * mul
-    val steps = 11
+    // Subtle calibrated shadow matching Miuix GlassShadows.Regular (~0.05-0.14 soft ambient)
+    val peakAlpha = (if (isDark) 0.16f else 0.09f) * mul
+    val steps = 10
 
     for (i in steps downTo 1) {
-        val t = i.toFloat() / steps.toFloat() // 1.0 outer -> 0.09 inner
+        val t = i.toFloat() / steps.toFloat()
         val expand = maxSpreadPx * t
-        // Quadratic falloff keeps core dense near rim and feathering silky wide outward
         val falloff = (1f - t) * (1f - t)
-        val layerAlpha = (peakAlpha * falloff * 0.42f).coerceIn(0f, 0.25f)
-        if (layerAlpha > 0.002f) {
+        val layerAlpha = (peakAlpha * falloff * 0.30f).coerceIn(0f, 0.08f)
+        if (layerAlpha > 0.0015f) {
             drawRoundRect(
                 color = Color.Black.copy(alpha = layerAlpha),
                 topLeft = Offset(-expand, -expand + shiftYPx * t),
                 size = Size(size.width + expand * 2f, size.height + expand * 2f),
-                cornerRadius = CornerRadius(baseRadiusPx + expand * 0.65f, baseRadiusPx + expand * 0.65f),
+                cornerRadius = CornerRadius(baseRadiusPx + expand * 0.6f, baseRadiusPx + expand * 0.6f),
             )
         }
     }
-    // Crisp ambient contact ring right along the glass edge
     drawRoundRect(
-        color = Color.Black.copy(alpha = (if (isDark) 0.26f else 0.09f) * mul),
-        topLeft = Offset(-1.dp.toPx(), 0.5.dp.toPx()),
-        size = Size(size.width + 2.dp.toPx(), size.height + 2.dp.toPx()),
-        cornerRadius = CornerRadius(baseRadiusPx + 1.dp.toPx(), baseRadiusPx + 1.dp.toPx()),
-        style = Stroke(width = 1.5.dp.toPx()),
+        color = Color.Black.copy(alpha = (if (isDark) 0.12f else 0.06f) * mul),
+        topLeft = Offset(-0.5.dp.toPx(), 0.5.dp.toPx()),
+        size = Size(size.width + 1.dp.toPx(), size.height + 1.dp.toPx()),
+        cornerRadius = CornerRadius(baseRadiusPx + 0.5.dp.toPx(), baseRadiusPx + 0.5.dp.toPx()),
+        style = Stroke(width = 1.dp.toPx()),
     )
 }
 
@@ -220,9 +309,8 @@ enum class GlassHighlightSize { SMALL, MIDDLE, BIG }
 
 /**
  * Miuix Soft-Glow Glass Surface:
- * - Over an opaque-backed `LayerBackdrop`, renders REAL Metal `textureBlur` + Miuix 3D `BloomStroke`
- *   edge `Highlight` shader + crisp top-edge specular rim.
- * - When `backdrop == null`, falls back gracefully to translucent high-craft soft-glow.
+ * - Follows global `LocalGlassAppearance` (blur radius, opacity, diagonal highlight angle & thickness).
+ * - Renders REAL Metal `textureBlur` + Miuix 3D `BloomStroke(dualPeak = true)` Top-Left <-> Bottom-Right highlight.
  */
 @Composable
 fun Modifier.miuixSoftGlowSurface(
@@ -230,40 +318,39 @@ fun Modifier.miuixSoftGlowSurface(
     shape: Shape = RoundedCornerShape(20.dp),
     isDark: Boolean = MiuixTheme.colorScheme.background.red < 0.3f,
     tintColor: Color = MiuixTheme.colorScheme.surface,
-    blurRadius: Float = 22f,
+    blurRadius: Float? = null,
     blurEnabled: Boolean = true,
     elevation: Dp = 10.dp,
     highlightSize: GlassHighlightSize = GlassHighlightSize.MIDDLE,
     tintAlphaOverride: Float? = null,
 ): Modifier {
+    val glassCfg = LocalGlassAppearance.current
     val useRealBlur = backdrop != null && blurEnabled
+    val effectiveBlur = (blurRadius ?: glassCfg.blurRadiusDp).coerceIn(4f, 64f)
     val tintAlpha = tintAlphaOverride ?: if (useRealBlur) {
-        if (isDark) 0.44f else 0.52f
+        glassCfg.opacity.coerceIn(0.12f, 0.94f)
     } else {
-        if (isDark) 0.86f else 0.90f
+        (glassCfg.opacity + 0.36f).coerceIn(0.70f, 0.96f)
     }
     val blurColors = BlurDefaults.blurColors(
         blendColors = listOf(BlendColorEntry(tintColor.copy(alpha = tintAlpha))),
         saturation = 1.24f,
     )
-    val glassHighlight = remember(isDark, highlightSize) {
-        when (highlightSize) {
-            GlassHighlightSize.SMALL -> if (isDark) Highlight.GlassStrokeSmallDark else Highlight.GlassStrokeSmallLight
-            GlassHighlightSize.MIDDLE -> if (isDark) Highlight.GlassStrokeMiddleDark else Highlight.GlassStrokeMiddleLight
-            GlassHighlightSize.BIG -> if (isDark) Highlight.GlassStrokeBigDark else Highlight.GlassStrokeBigLight
-        }
+    val intensityMul = when (highlightSize) {
+        GlassHighlightSize.SMALL -> 1.15f
+        GlassHighlightSize.MIDDLE -> 1.0f
+        GlassHighlightSize.BIG -> 0.92f
     }
-    val specularBrush = Brush.verticalGradient(
-        colors = if (isDark) {
-            listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.06f))
-        } else {
-            listOf(Color.White.copy(alpha = 0.95f), Color.Black.copy(alpha = 0.07f))
-        },
+    val glassHighlight = rememberDiagonalGlassHighlight(
+        isDark = isDark,
+        angleDeg = glassCfg.highlightAngleDeg,
+        widthDp = glassCfg.highlightWidthDp,
+        intensityMultiplier = intensityMul,
     )
     val shadowColor = if (isDark) {
-        Color.Black.copy(alpha = 0.48f)
+        Color.Black.copy(alpha = 0.36f)
     } else {
-        Color.Black.copy(alpha = 0.14f)
+        Color.Black.copy(alpha = 0.12f)
     }
 
     return this
@@ -279,27 +366,25 @@ fun Modifier.miuixSoftGlowSurface(
                 Modifier.textureBlur(
                     backdrop = backdrop!!,
                     shape = shape,
-                    blurRadius = blurRadius,
+                    blurRadius = effectiveBlur,
                     colors = blurColors,
                     highlight = glassHighlight,
                 )
             } else {
-                Modifier.background(
-                    Brush.verticalGradient(
-                        listOf(
-                            tintColor.copy(alpha = (tintAlpha + 0.05f).coerceAtMost(0.98f)),
-                            tintColor.copy(alpha = tintAlpha),
-                        ),
-                    ),
-                )
+                Modifier
+                    .background(tintColor.copy(alpha = tintAlpha))
+                    .border(
+                        width = glassCfg.highlightWidthDp.coerceIn(0.5f, 2.2f).dp,
+                        brush = diagonalFallbackBorderBrush(isDark, glassCfg.highlightAngleDeg),
+                        shape = shape,
+                    )
             },
         )
-        .border(width = 0.75.dp, brush = specularBrush, shape = shape)
 }
 
 /**
- * High-contrast Miuix Glass Circular Button with real Metal blur + 3D BloomStroke Highlight rim.
- * Ensures top-right Bookshelf action buttons stand out crisply in both dark and light modes.
+ * High-contrast Miuix Glass Circular Button with real Metal blur + diagonal Top-Left <-> Bottom-Right
+ * 3D BloomStroke Highlight rim driven by `LocalGlassAppearance`.
  */
 @Composable
 fun MiuixGlassHighlightButton(
@@ -312,47 +397,41 @@ fun MiuixGlassHighlightButton(
     iconSize: Dp = 18.dp,
     onClick: () -> Unit,
 ) {
+    val glassCfg = LocalGlassAppearance.current
     val isDark = MiuixTheme.colorScheme.background.red < 0.3f
     val primary = MiuixTheme.colorScheme.primary
     val useRealBlur = backdrop != null && blurEnabled
 
     val tintColor = when {
         highlighted -> primary
-        isDark -> Color(0xFF3A3D47) // Elevated luminous slate glass so dark mode contrast is unmistakable
+        isDark -> Color(0xFF3A3D47)
         else -> Color.White
     }
     val tintAlpha = when {
-        highlighted -> if (useRealBlur) 0.84f else 0.96f
-        isDark -> if (useRealBlur) 0.62f else 0.88f
-        else -> if (useRealBlur) 0.74f else 0.94f
+        highlighted -> if (useRealBlur) (glassCfg.opacity + 0.30f).coerceIn(0.72f, 0.95f) else 0.96f
+        isDark -> if (useRealBlur) (glassCfg.opacity + 0.12f).coerceIn(0.32f, 0.92f) else 0.88f
+        else -> if (useRealBlur) (glassCfg.opacity + 0.22f).coerceIn(0.45f, 0.94f) else 0.94f
     }
     val fg = when {
         highlighted -> MiuixTheme.colorScheme.onPrimary
         isDark -> Color(0xFFF5F6FA)
         else -> Color(0xFF1A1C22)
     }
-    val borderBrush = Brush.verticalGradient(
-        colors = when {
-            highlighted -> listOf(
-                Color.White.copy(alpha = 0.58f),
-                Color.White.copy(alpha = 0.14f),
-            )
-            isDark -> listOf(
-                Color.White.copy(alpha = 0.42f),
-                Color.White.copy(alpha = 0.12f),
-            )
-            else -> listOf(
-                Color.White.copy(alpha = 0.98f),
-                Color.Black.copy(alpha = 0.10f),
-            )
-        },
-    )
     val blurColors = BlurDefaults.blurColors(
         blendColors = listOf(BlendColorEntry(tintColor.copy(alpha = tintAlpha))),
         saturation = 1.3f,
     )
-    val highlight = if (isDark || highlighted) Highlight.GlassStrokeSmallDark else Highlight.GlassStrokeSmallLight
-    val glowColor = if (highlighted) primary.copy(alpha = 0.48f) else Color.Black.copy(alpha = if (isDark) 0.52f else 0.16f)
+    val highlight = rememberDiagonalGlassHighlight(
+        isDark = isDark || highlighted,
+        angleDeg = glassCfg.highlightAngleDeg,
+        widthDp = glassCfg.highlightWidthDp,
+        intensityMultiplier = if (highlighted) 1.3f else 1.18f,
+    )
+    val glowColor = if (highlighted) {
+        primary.copy(alpha = 0.42f)
+    } else {
+        Color.Black.copy(alpha = if (isDark) 0.42f else 0.14f)
+    }
 
     Box(
         contentAlignment = Alignment.Center,
@@ -360,7 +439,7 @@ fun MiuixGlassHighlightButton(
             .size(size)
             .hyperOsPressScale(pressedScale = 0.90f, hapticOnTap = true, onClick = onClick)
             .shadow(
-                elevation = if (highlighted) 10.dp else 7.dp,
+                elevation = if (highlighted) 9.dp else 6.dp,
                 shape = CircleShape,
                 ambientColor = glowColor,
                 spotColor = glowColor,
@@ -371,22 +450,20 @@ fun MiuixGlassHighlightButton(
                     Modifier.textureBlur(
                         backdrop = backdrop!!,
                         shape = CircleShape,
-                        blurRadius = 20f,
+                        blurRadius = glassCfg.blurRadiusDp.coerceIn(8f, 48f),
                         colors = blurColors,
                         highlight = highlight,
                     )
                 } else {
-                    Modifier.background(
-                        Brush.verticalGradient(
-                            listOf(
-                                tintColor.copy(alpha = (tintAlpha + 0.06f).coerceAtMost(1f)),
-                                tintColor.copy(alpha = tintAlpha),
-                            ),
-                        ),
-                    )
+                    Modifier
+                        .background(tintColor.copy(alpha = tintAlpha))
+                        .border(
+                            width = glassCfg.highlightWidthDp.coerceIn(0.5f, 2.2f).dp,
+                            brush = diagonalFallbackBorderBrush(isDark || highlighted, glassCfg.highlightAngleDeg),
+                            shape = CircleShape,
+                        )
                 },
-            )
-            .border(width = 0.9.dp, brush = borderBrush, shape = CircleShape),
+            ),
     ) {
         Icon(
             imageVector = icon,
@@ -398,10 +475,13 @@ fun MiuixGlassHighlightButton(
 }
 
 /**
- * Legado / Miuix-Glass style Floating Option Popup:
- * - ZERO full-screen window dimming (distinguishes foreground & background via soft multi-ring edge gradient shadow).
- * - Semi-transparent real Metal frosted glass material (`textureBlur` + `Highlight.GlassStrokeBig*`).
- * - Authentic Miuix `GlassDropdownPopup` nonlinear dual-spring arc + scale + `BlurEffect` blur transition animation!
+ * Authentic Miuix `GlassDropdownPopup` port (matching the reference video frame-by-frame!):
+ * - Content-adaptive width (fits widest option + checkmark snugly — ZERO wasted blank space!).
+ * - True VERTICAL UNFOLD clip-reveal (`ARC_START_WIDTH = 0.69f`, `ARC_START_RATIO = 0.20f`) with
+ *   dual-speed Folme arc springs (`arcBounds` & `arcPosition`).
+ * - Exact one-sided exit blur (`snap()` razor-sharp on open; `0dp -> 28dp` soft `BlurEffect` ONLY on close!).
+ * - High-opacity (`0.78f` dark / `0.85f` light) deep-blur (`48dp`) frosted glass with subtle `GlassShadows.Regular`
+ *   edge halo (independent of global glass opacity/blur sliders) + diagonal Top-Left <-> Bottom-Right highlight!
  */
 @Composable
 fun MiuixGlassListPopup(
@@ -411,7 +491,6 @@ fun MiuixGlassListPopup(
     backdrop: LayerBackdrop?,
     blurEnabled: Boolean = true,
     alignment: PopupPositionProvider.Align = PopupPositionProvider.Align.End,
-    popupPositionProvider: PopupPositionProvider = ListPopupDefaults.DropdownPositionProvider,
     renderInRootScaffold: Boolean = true,
     onDismissRequest: () -> Unit,
     onSelect: (Int) -> Unit,
@@ -420,37 +499,37 @@ fun MiuixGlassListPopup(
     LaunchedEffect(show) {
         visibility.targetState = show
     }
-    val transition = rememberTransition(visibility, label = "miuixGlassPopup")
+    val transition = rememberTransition(visibility, label = "miuixGlassDropdown")
     val sizeProgress by transition.animateFloat(
         transitionSpec = { HyperOsMotion.glassPopupSize(targetState) },
-        label = "glassPopupSize",
+        label = "glassDropdownSize",
     ) { if (it) 1f else 0f }
     val posProgress by transition.animateFloat(
         transitionSpec = { HyperOsMotion.glassPopupPosition(targetState) },
-        label = "glassPopupPos",
+        label = "glassDropdownPos",
     ) { if (it) 1f else 0f }
+    // Exact Miuix GlassMotion.arcFade: 50ms linear in, 200ms linear out
     val fadeProgress by transition.animateFloat(
-        transitionSpec = { tween(durationMillis = if (targetState) 75 else 185, easing = LinearEasing) },
-        label = "glassPopupFade",
+        transitionSpec = { tween(durationMillis = if (targetState) 50 else 200, easing = LinearEasing) },
+        label = "glassDropdownFade",
     ) { if (it) 1f else 0f }
+    // Exact Miuix GlassMotion.arcBlur: snap() on enter (NO blur on open!), 200ms blur-out ONLY on close!
     val sharpnessProgress by transition.animateFloat(
-        transitionSpec = { tween(durationMillis = if (targetState) 160 else 195, easing = LinearEasing) },
-        label = "glassPopupBlur",
+        transitionSpec = { if (targetState) snap() else tween(durationMillis = 200, easing = LinearEasing) },
+        label = "glassDropdownBlur",
     ) { if (it) 1f else 0f }
 
-    val active = show || sizeProgress > 0.005f || fadeProgress > 0.005f
+    val active = show || sizeProgress > 0.003f || fadeProgress > 0.003f
     if (!active) return
 
-    var parentBounds by remember { mutableStateOf(IntRect.Zero) }
-    var popupContentSize by remember { mutableStateOf(IntSize.Zero) }
-    var hostPositionInWindow by remember { mutableStateOf(Offset.Zero) }
+    var anchorBounds by remember { mutableStateOf(IntRect.Zero) }
+    var hostOrigin by remember { mutableStateOf(Offset.Zero) }
 
-    // Measure parent anchor bounds in window coordinates
     Spacer(
         modifier = Modifier.onGloballyPositioned { child ->
             child.parentLayoutCoordinates?.let { parent ->
                 val pos = parent.positionInWindow()
-                parentBounds = IntRect(
+                anchorBounds = IntRect(
                     left = pos.x.toInt(),
                     top = pos.y.toInt(),
                     right = pos.x.toInt() + parent.size.width,
@@ -459,207 +538,315 @@ fun MiuixGlassListPopup(
             }
         },
     )
-    if (parentBounds == IntRect.Zero) return
-
-    val layoutInfo = rememberListPopupLayoutInfo(
-        alignment = alignment,
-        popupPositionProvider = popupPositionProvider,
-        parentBounds = parentBounds,
-        popupContentSize = popupContentSize,
-    )
+    if (anchorBounds == IntRect.Zero) return
 
     val visibleState = remember { mutableStateOf(false) }
     visibleState.value = active
 
     val isDark = MiuixTheme.colorScheme.background.red < 0.3f
-    val density = LocalDensity.current
+    val glassCfg = LocalGlassAppearance.current
     val useRealBlur = backdrop != null && blurEnabled
-    val glassTint = if (isDark) {
-        Color(0xFF282A31).copy(alpha = if (useRealBlur) 0.56f else 0.88f)
+    val windowInfo = LocalWindowInfo.current
+    val layoutDirection = LocalLayoutDirection.current
+    val statusBars = WindowInsets.statusBars
+    val navBars = WindowInsets.navigationBars
+
+    // Dedicated high-opacity, strong-blur popup glass (independent of global glass sliders!)
+    val popupTintColor = if (isDark) Color(0xFF26272C) else Color(0xFFFCFCFE)
+    val popupTintAlpha = if (useRealBlur) {
+        if (isDark) 0.78f else 0.85f
     } else {
-        Color(0xFFFCFCFE).copy(alpha = if (useRealBlur) 0.64f else 0.92f)
+        if (isDark) 0.95f else 0.97f
     }
-    val blurColors = BlurDefaults.blurColors(
-        blendColors = listOf(BlendColorEntry(glassTint)),
-        saturation = 1.28f,
+    val popupBlurColors = BlurDefaults.blurColors(
+        blendColors = listOf(BlendColorEntry(popupTintColor.copy(alpha = popupTintAlpha))),
+        saturation = 1.22f,
     )
-    val glassHighlight = if (isDark) Highlight.GlassStrokeBigDark else Highlight.GlassStrokeBigLight
-    val borderBrush = Brush.verticalGradient(
-        colors = if (isDark) {
-            listOf(Color.White.copy(alpha = 0.28f), Color.White.copy(alpha = 0.07f))
-        } else {
-            listOf(Color.White.copy(alpha = 0.96f), Color.Black.copy(alpha = 0.08f))
-        },
+    val popupHighlight = rememberDiagonalGlassHighlight(
+        isDark = isDark,
+        angleDeg = glassCfg.highlightAngleDeg,
+        widthDp = glassCfg.highlightWidthDp,
+        intensityMultiplier = 1.15f,
     )
 
     PopupLayout(
         visible = visibleState,
-        enableWindowDim = false, // ZERO full-screen dimming!
+        enableWindowDim = false, // Zero full-screen dimming!
         enableBackHandler = false,
         enterTransition = EnterTransition.None,
         exitTransition = ExitTransition.None,
         renderInRootScaffold = renderInRootScaffold,
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .onGloballyPositioned { coords ->
-                    hostPositionInWindow = coords.positionInWindow()
-                }
-                .pointerInput(Unit) {
-                    detectTapGestures(onTap = { onDismissRequest() })
-                }
-                .layout { measurable, constraints ->
-                    val windowBounds = layoutInfo.windowBounds
-                    val popupMargin = layoutInfo.popupMargin
-                    val minW = 196.dp.roundToPx().coerceAtMost(constraints.maxWidth)
-                    val maxW = 268.dp.roundToPx().coerceAtMost(constraints.maxWidth)
-                    val maxH = (windowBounds.height - popupMargin.top - popupMargin.bottom - 24.dp.roundToPx())
-                        .coerceAtLeast(120.dp.roundToPx())
-                    val placeable = measurable.measure(
-                        constraints.copy(
-                            minWidth = minW,
-                            maxWidth = maxW,
-                            minHeight = 0,
-                            maxHeight = maxH,
-                        ),
-                    )
-                    val measuredSize = IntSize(placeable.width, placeable.height)
-                    val calculatedOffset = popupPositionProvider.calculatePosition(
-                        parentBounds,
-                        windowBounds,
-                        layoutDirection,
-                        measuredSize,
-                        popupMargin,
-                        alignment,
-                    )
-                    val adjustedOffset = IntOffset(
-                        x = calculatedOffset.x - hostPositionInWindow.x.toInt(),
-                        y = calculatedOffset.y - hostPositionInWindow.y.toInt(),
-                    )
-                    layout(constraints.maxWidth, constraints.maxHeight) {
-                        placeable.place(adjustedOffset)
-                    }
-                },
-        ) {
-            val clampedSize = sizeProgress.coerceIn(0f, 1.05f)
-            val clampedPos = posProgress.coerceIn(0f, 1.05f)
-            val cornerDp = lerp(8f, 20f, clampedSize.coerceIn(0f, 1f)).dp
-            val popupShape = RoundedCornerShape(cornerDp)
-            val (showBelow, showAbove, isRightAligned) = layoutInfo.popupLayoutPosition
-
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Outside-tap dismiss layer
             Box(
                 modifier = Modifier
-                    .onGloballyPositioned { coords ->
-                        if (popupContentSize != coords.size) {
-                            popupContentSize = coords.size
-                        }
-                    }
+                    .fillMaxSize()
+                    .onGloballyPositioned { hostOrigin = it.positionInWindow() }
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { onDismissRequest() })
+                    },
+            )
+
+            // Exact Miuix GlassPopupSurface + arcFrame layout:
+            // Outer Layout positions the panel container; Inner Layout sizes strictly to animated
+            // (panelW, panelH) with .drawGlassEdgeShadow + .clip(animShape) so foreground rows
+            // unfold VERTICALLY inside the rounded glass silhouette (never overflowing!).
+            val sFrac = sizeProgress.coerceAtLeast(0f)
+            val pFrac = posProgress.coerceAtLeast(0f)
+            val cornerDp = lerp(6f, 22f, sFrac.coerceIn(0f, 1f)).dp
+            val animShape = RoundedCornerShape(cornerDp)
+            val panelPlacement = remember { PopupRectHolder() }
+
+            Layout(
+                modifier = Modifier
+                    .fillMaxSize()
                     .graphicsLayer {
-                        val scale = lerp(0.68f, 1.0f, clampedSize).coerceAtLeast(0.01f)
-                        scaleX = scale
-                        scaleY = scale
-                        transformOrigin = layoutInfo.localTransformOrigin
-                        // Dual-speed arc translation from anchor edge (Miuix GlassDropdownPopup feel)
-                        val arcDx = (1f - clampedPos) * (if (isRightAligned) 10.dp.toPx() else -10.dp.toPx())
-                        val arcDy = (1f - clampedPos) * when {
-                            showBelow -> -14.dp.toPx()
-                            showAbove -> 14.dp.toPx()
-                            else -> 0f
+                        // Hide first tiny sliver on open (ARC_VISIBLE_FRACTION = 0.1f)
+                        alpha = if (show && sFrac <= 0.10f) 0f else fadeProgress.coerceIn(0f, 1f)
+                        // One-sided exit blur ONLY (snap sharp on enter, soft mist dissolve on close!)
+                        val exitBlurDp = (1f - sharpnessProgress.coerceIn(0f, 1f)) * 28f
+                        val exitBlurPx = exitBlurDp * this.density
+                        renderEffect = if (exitBlurPx > 0.6f) {
+                            BlurEffect(exitBlurPx, exitBlurPx, TileMode.Decal)
+                        } else {
+                            null
                         }
-                        translationX = arcDx
-                        translationY = arcDy
-                        alpha = fadeProgress.coerceIn(0f, 1f)
-                        // Authentic Miuix glass blur-in / blur-out transition
-                        val blurDp = (1f - sharpnessProgress.coerceIn(0f, 1f)) * (if (show) 12f else 24f)
-                        val blurPx = blurDp * this.density
-                        renderEffect = if (blurPx > 0.6f) BlurEffect(blurPx, blurPx, TileMode.Decal) else null
-                    }
-                    .drawGlassEdgeShadow(
-                        cornerRadius = cornerDp,
-                        spreadRadius = 30.dp,
-                        offsetY = 6.dp,
-                        isDark = isDark,
-                        alphaMultiplier = { fadeProgress },
-                    )
-                    .clip(popupShape)
-                    .then(
-                        if (useRealBlur) {
-                            Modifier.textureBlur(
-                                backdrop = backdrop!!,
-                                shape = popupShape,
-                                blurRadius = 26f,
-                                colors = blurColors,
-                                highlight = glassHighlight,
+                    },
+                content = {
+                    // Single animated panel container: shadow OUTSIDE clip, glass + rows INSIDE clip!
+                    Layout(
+                        modifier = Modifier
+                            .drawGlassEdgeShadow(
+                                cornerRadius = cornerDp,
+                                spreadRadius = 24.dp,
+                                offsetY = 3.dp,
+                                isDark = isDark,
+                                alphaMultiplier = { fadeProgress },
                             )
-                        } else {
-                            Modifier.background(glassTint)
-                        },
-                    )
-                    .border(width = 0.8.dp, brush = borderBrush, shape = popupShape)
-                    // Consume inner taps so clicking padding inside the glass card won't dismiss
-                    .pointerInput(Unit) { detectTapGestures {} },
-            ) {
-                Column(
-                    modifier = Modifier
-                        .verticalScroll(rememberScrollState())
-                        .padding(vertical = 6.dp, horizontal = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    items.forEachIndexed { idx, label ->
-                        val isSelected = idx == selectedIndex
-                        val itemBg = if (isSelected) {
-                            MiuixTheme.colorScheme.primary.copy(alpha = if (isDark) 0.22f else 0.13f)
-                        } else {
-                            Color.Transparent
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(13.dp))
-                                .background(itemBg)
-                                .clickable(enabled = show) {
+                            .clip(animShape)
+                            .pointerInput(Unit) { detectTapGestures {} },
+                        content = {
+                            // Child 0: Frosted glass background + diagonal Top-Left <-> Bottom-Right highlight
+                            Box(
+                                modifier = Modifier
+                                    .then(
+                                        if (useRealBlur) {
+                                            Modifier.textureBlur(
+                                                backdrop = backdrop!!,
+                                                shape = animShape,
+                                                blurRadius = 48f,
+                                                colors = popupBlurColors,
+                                                highlight = popupHighlight,
+                                            )
+                                        } else {
+                                            Modifier
+                                                .background(popupTintColor.copy(alpha = popupTintAlpha))
+                                                .border(
+                                                    width = glassCfg.highlightWidthDp.coerceIn(0.5f, 2.2f).dp,
+                                                    brush = diagonalFallbackBorderBrush(isDark, glassCfg.highlightAngleDeg),
+                                                    shape = animShape,
+                                                )
+                                        },
+                                    ),
+                            )
+
+                            // Child 1: Content-adaptive intrinsic-width option list (zero wasted blank space!)
+                            AdaptivePopupColumn(
+                                items = items,
+                                selectedIndex = selectedIndex,
+                                interactive = show,
+                                onSelect = { idx ->
                                     PlatformBridge.hapticLight()
                                     onSelect(idx)
                                     onDismissRequest()
-                                }
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                        ) {
-                            Text(
-                                text = label,
-                                fontSize = 14.sp,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (isSelected) {
-                                    MiuixTheme.colorScheme.primary
-                                } else {
-                                    MiuixTheme.colorScheme.onSurface
                                 },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
                             )
-                            if (isSelected) {
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Icon(
-                                    imageVector = MiuixReaderIcons.Check,
-                                    contentDescription = "已选中",
-                                    tint = MiuixTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                        },
+                    ) { innerMeasurables, innerConstraints ->
+                        val containerSize = windowInfo.containerSize
+                        val winW = containerSize.width.coerceAtLeast(innerConstraints.maxWidth)
+                        val winH = containerSize.height.coerceAtLeast(innerConstraints.maxHeight)
+                        val safeTop = statusBars.getTop(this).toFloat()
+                        val safeBottom = (winH - navBars.getBottom(this)).toFloat().coerceAtLeast(safeTop + 100f)
+                        val safeMarginPx = 12.dp.toPx()
+
+                        val minW = 132.dp.roundToPx().coerceAtMost(innerConstraints.maxWidth)
+                        val maxW = 264.dp.roundToPx()
+                            .coerceAtMost((winW - safeMarginPx * 2f).toInt().coerceAtLeast(minW))
+                        val maxH = (safeBottom - safeTop - safeMarginPx * 2f).toInt()
+                            .coerceAtLeast(120.dp.roundToPx())
+
+                        // Measure foreground naturally to fit widest option text + checkmark!
+                        val foreground = innerMeasurables[1].measure(
+                            Constraints(minWidth = minW, maxWidth = maxW, minHeight = 0, maxHeight = maxH),
+                        )
+                        val endW = foreground.width.toFloat().coerceAtLeast(minW.toFloat())
+                        val endH = foreground.height.toFloat().coerceAtLeast(44.dp.toPx())
+
+                        val alignRight = when (alignment) {
+                            PopupPositionProvider.Align.End,
+                            PopupPositionProvider.Align.TopEnd,
+                            PopupPositionProvider.Align.BottomEnd,
+                            -> layoutDirection == LayoutDirection.Ltr
+                            else -> layoutDirection != LayoutDirection.Ltr
+                        }
+                        val wantedLeft = if (alignRight) anchorBounds.right - endW else anchorBounds.left.toFloat()
+                        val settledLeft = wantedLeft.coerceIn(
+                            safeMarginPx,
+                            (winW - endW - safeMarginPx).coerceAtLeast(safeMarginPx),
+                        )
+
+                        val spaceBelow = safeBottom - safeMarginPx - anchorBounds.top
+                        val spaceAbove = anchorBounds.bottom - (safeTop + safeMarginPx)
+                        val openDownward = endH <= spaceBelow || spaceBelow >= spaceAbove
+                        val wantedTop = if (openDownward) {
+                            anchorBounds.top.toFloat()
+                        } else {
+                            anchorBounds.bottom - endH
+                        }
+                        val settledTop = wantedTop.coerceIn(
+                            safeTop + safeMarginPx,
+                            (safeBottom - endH - safeMarginPx).coerceAtLeast(safeTop + safeMarginPx),
+                        )
+                        val settledRect = Rect(settledLeft, settledTop, settledLeft + endW, settledTop + endH)
+
+                        // Exact Miuix GlassDropdownPopup arcFrame math:
+                        // Starts at 69% width and flat 22% aspect ratio, then unfolds VERTICALLY!
+                        val startW = endW * 0.69f
+                        val startH = (startW * 0.22f).coerceAtMost(endH)
+                        val curW = (startW + (endW - startW) * sFrac).coerceAtLeast(1f)
+                        val endRatio = endH / endW.coerceAtLeast(1f)
+                        val curRatio = 0.22f + (endRatio - 0.22f) * sFrac
+                        val curH = (curW * curRatio).coerceAtLeast(1f)
+
+                        val startCx = if (alignRight) settledRect.right - startW / 2f else settledRect.left + startW / 2f
+                        val minStartCy = settledRect.top + startH / 2f
+                        val maxStartCy = (settledRect.bottom - startH / 2f).coerceAtLeast(minStartCy)
+                        val anchorCy = (anchorBounds.top + anchorBounds.bottom) / 2f
+                        val startCy = when {
+                            anchorBounds.top > settledRect.top && anchorBounds.bottom < settledRect.bottom ->
+                                anchorCy.coerceIn(minStartCy, maxStartCy)
+                            openDownward -> minStartCy
+                            else -> maxStartCy
+                        }
+
+                        val curCx = startCx + (settledRect.center.x - startCx) * pFrac
+                        val curCy = startCy + (settledRect.center.y - startCy) * pFrac
+                        val panelLeft = curCx - curW / 2f
+                        val panelTop = curCy - curH / 2f
+                        panelPlacement.rect = Rect(panelLeft, panelTop, panelLeft + curW, panelTop + curH)
+
+                        val panelWInt = curW.fastRoundToInt().coerceAtLeast(1)
+                        val panelHInt = curH.fastRoundToInt().coerceAtLeast(1)
+                        val background = innerMeasurables[0].measure(Constraints.fixed(panelWInt, panelHInt))
+                        val contentScale = (0.69f + 0.31f * sFrac).coerceAtLeast(0.01f)
+
+                        // Sizing this Layout to (panelWInt, panelHInt) enforces TRUE vertical clip-unfold!
+                        layout(panelWInt, panelHInt) {
+                            background.place(0, 0)
+                            foreground.placeWithLayer(0, 0) {
+                                transformOrigin = TransformOrigin(0f, 0f)
+                                scaleX = contentScale
+                                scaleY = contentScale
                             }
                         }
                     }
+                },
+            ) { outerMeasurables, outerConstraints ->
+                val panelPlaceable = outerMeasurables[0].measure(outerConstraints.copy(minWidth = 0, minHeight = 0))
+                val r = panelPlacement.rect
+                val placeX = (r.left - hostOrigin.x).fastRoundToInt()
+                val placeY = (r.top - hostOrigin.y).fastRoundToInt()
+                layout(outerConstraints.maxWidth, outerConstraints.maxHeight) {
+                    panelPlaceable.place(placeX, placeY)
                 }
             }
         }
     }
 }
 
+private class PopupRectHolder {
+    var rect: Rect = Rect.Zero
+}
+
 /**
- * Drop-in Glass Dropdown Preference matching Miuix Settings rows, powered by [MiuixGlassListPopup]
- * (no full-screen dimming, soft edge gradient shadow, frosted glass blur & blur-in/out motion).
+ * Self-sizing popup column that measures the exact intrinsic width of its widest option item
+ * (text + checkmark + padding) instead of stretching to a wide empty rectangle.
+ */
+@Composable
+private fun AdaptivePopupColumn(
+    items: List<String>,
+    selectedIndex: Int,
+    interactive: Boolean,
+    onSelect: (Int) -> Unit,
+) {
+    val scrollState = rememberScrollState()
+    val primary = MiuixTheme.colorScheme.primary
+    val onSurface = MiuixTheme.colorScheme.onSurface
+
+    Layout(
+        modifier = Modifier
+            .verticalScroll(scrollState)
+            .padding(vertical = 8.dp),
+        content = {
+            items.forEachIndexed { idx, label ->
+                val isSelected = idx == selectedIndex
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .heightIn(min = 44.dp)
+                        .padding(horizontal = 6.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(enabled = interactive) { onSelect(idx) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text = label,
+                        fontSize = 15.sp,
+                        fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
+                        color = if (isSelected) primary else onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.width(18.dp))
+                    Icon(
+                        imageVector = MiuixReaderIcons.Check,
+                        contentDescription = if (isSelected) "已选中" else null,
+                        tint = if (isSelected) primary else Color.Transparent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        },
+    ) { measurables, constraints ->
+        var maxRowW = 0
+        for (m in measurables) {
+            val w = m.maxIntrinsicWidth(constraints.maxHeight)
+            if (w > maxRowW) maxRowW = w
+        }
+        val targetW = maxRowW.coerceIn(constraints.minWidth, constraints.maxWidth)
+        val rowConstraints = Constraints(
+            minWidth = targetW,
+            maxWidth = targetW,
+            minHeight = 0,
+            maxHeight = Constraints.Infinity,
+        )
+        val placeables = measurables.map { it.measure(rowConstraints) }
+        val totalH = placeables.sumOf { it.height }
+        layout(targetW, totalH) {
+            var y = 0
+            for (p in placeables) {
+                p.placeRelative(0, y)
+                y += p.height
+            }
+        }
+    }
+}
+
+/**
+ * Drop-in Glass Dropdown Preference matching Miuix Settings rows, powered by [MiuixGlassListPopup].
  */
 @Composable
 fun MiuixGlassDropdownPreference(
@@ -718,7 +905,6 @@ fun MiuixGlassDropdownPreference(
 
 /**
  * Clean HyperOS Segmented Tabs without sticky gray borders between pills.
- * Includes a spring-animated floating active pill + iOS Taptic Engine light haptic feedback.
  */
 @Composable
 fun MiuixSegmentedTabs(
@@ -814,10 +1000,8 @@ fun MiuixSegmentedTabs(
 }
 
 /**
- * Velocity-Responsive Morphing HyperOS Top Bar with TRUE Progressive Gaussian Blur:
- * - Tracks finger & fast fling velocity 1:1 while scrolling (`isScrolling == true`, ZERO lag!),
- *   then settles cleanly with a critically-damped HyperOS spring on release.
- * - Gentle, natural curved glide from left large title (28sp) to centered compact title (~18sp).
+ * Velocity-Responsive Morphing HyperOS Top Bar with TRUE Progressive Gaussian Blur
+ * driven by `LocalGlassAppearance.blurRadiusDp` and `opacity`.
  */
 @Composable
 fun MiuixMorphingTopBar(
@@ -829,11 +1013,11 @@ fun MiuixMorphingTopBar(
     blurEnabled: Boolean = true,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
+    val glassCfg = LocalGlassAppearance.current
     val clampedTarget = collapseFraction.coerceIn(0f, 1f)
     val morphAnim = remember { Animatable(clampedTarget) }
     LaunchedEffect(clampedTarget, isScrolling) {
         if (isScrolling) {
-            // Finger-locked 1:1 tracking so fast flicks never lag half a beat behind
             morphAnim.snapTo(clampedTarget)
         } else {
             morphAnim.animateTo(
@@ -855,8 +1039,9 @@ fun MiuixMorphingTopBar(
         fraction = progress,
     ).dp
 
+    val topTintAlpha = (glassCfg.opacity * 0.48f).coerceIn(0.10f, 0.55f)
     val blurColors = BlurDefaults.blurColors(
-        blendColors = listOf(BlendColorEntry(surface.copy(alpha = 0.24f))),
+        blendColors = listOf(BlendColorEntry(surface.copy(alpha = topTintAlpha))),
         saturation = 1.18f,
     )
 
@@ -875,7 +1060,7 @@ fun MiuixMorphingTopBar(
                     .progressiveTextureBlur(
                         backdrop = backdrop,
                         shape = RectangleShape,
-                        blurRadius = 24f,
+                        blurRadius = glassCfg.blurRadiusDp.coerceIn(8f, 48f),
                         gradient = ProgressiveBlur.Top.copy(
                             startFraction = 0.0f,
                             endFraction = 1.0f,
@@ -1013,7 +1198,6 @@ fun MiuixFloatingCapsuleBottomBar(
                 .miuixSoftGlowSurface(
                     backdrop = backdrop,
                     shape = pillShape,
-                    blurRadius = 22f,
                     blurEnabled = blurEnabled,
                     elevation = 12.dp,
                     highlightSize = GlassHighlightSize.BIG,

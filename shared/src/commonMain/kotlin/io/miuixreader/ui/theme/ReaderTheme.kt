@@ -70,6 +70,10 @@ data class ReaderSettings(
     val followSystemDark: Boolean = true,
     val forceDarkMode: Boolean = false,
     val enableSoftGlowBlur: Boolean = true,
+    val glassHighlightAngleDeg: Float = 45f, // 默认 45° = 左上 ↔ 右下 Miuix 对角高光
+    val glassHighlightWidthDp: Float = 1.0f, // 0.4..2.4 dp
+    val glassOpacity: Float = 0.50f,         // 0.15..0.90 全局高级材质不透明度（不含列表弹窗）
+    val glassBlurRadiusDp: Float = 24f,      // 8..48 dp 全局高级材质模糊半径（不含列表弹窗）
     val gridLayout: Boolean = true,
     val bookshelfSortMode: Int = 0, // 0=最近阅读, 1=书名排序, 2=阅读进度
     val transitionMode: ReaderTransitionMode = ReaderTransitionMode.PARALLAX,

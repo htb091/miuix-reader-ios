@@ -53,6 +53,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -71,7 +72,6 @@ import io.miuixreader.ui.miuix.MiuixMorphingTopBar
 import io.miuixreader.ui.miuix.MiuixSegmentedTabs
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.ListPopupDefaults
 import top.yukonga.miuix.kmp.basic.PopupPositionProvider
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
@@ -90,6 +90,7 @@ fun BookshelfScreen(
     blurEnabled: Boolean,
     statusMessage: String?,
     sharedBackdrop: LayerBackdrop?,
+    hiddenBookId: String? = null,
     onToggleLayout: () -> Unit,
     onChangeSortMode: (Int) -> Unit,
     onImportBook: () -> Unit,
@@ -215,6 +216,7 @@ fun BookshelfScreen(
                                             rowBooks.forEach { book ->
                                                 BookGridItem(
                                                     book = book,
+                                                    isCoverHidden = book.id == hiddenBookId,
                                                     onClick = { coverRect -> onOpenBook(book, coverRect) },
                                                     onLongClick = {
                                                         PlatformBridge.hapticMedium()
@@ -276,6 +278,7 @@ fun BookshelfScreen(
                                     tabBooks.forEach { book ->
                                         BookListItem(
                                             book = book,
+                                            isCoverHidden = book.id == hiddenBookId,
                                             onClick = { coverRect -> onOpenBook(book, coverRect) },
                                             onLongClick = {
                                                 PlatformBridge.hapticMedium()
@@ -323,7 +326,6 @@ fun BookshelfScreen(
                             backdrop = localBackdrop,
                             blurEnabled = blurEnabled,
                             alignment = PopupPositionProvider.Align.TopEnd,
-                            popupPositionProvider = ListPopupDefaults.ContextMenuPositionProvider,
                             onDismissRequest = { showSortPopup = false },
                             onSelect = { idx ->
                                 if (idx == 3) onToggleLayout() else onChangeSortMode(idx)
@@ -449,6 +451,7 @@ private fun EmptyBookshelfCard(tab: Int) {
 @Composable
 private fun BookGridItem(
     book: LocalBook,
+    isCoverHidden: Boolean,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -473,6 +476,9 @@ private fun BookGridItem(
                 .aspectRatio(0.69f)
                 .onGloballyPositioned { coords ->
                     coverBounds = coords.boundsInWindow()
+                }
+                .graphicsLayer {
+                    alpha = if (isCoverHidden) 0f else 1f
                 }
                 .shadow(
                     elevation = 7.dp,
@@ -627,6 +633,7 @@ private fun BookGridItem(
 @Composable
 private fun BookListItem(
     book: LocalBook,
+    isCoverHidden: Boolean,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -656,6 +663,9 @@ private fun BookListItem(
                     .size(width = 48.dp, height = 68.dp)
                     .onGloballyPositioned { coords ->
                         thumbBounds = coords.boundsInWindow()
+                    }
+                    .graphicsLayer {
+                        alpha = if (isCoverHidden) 0f else 1f
                     }
                     .shadow(4.dp, RoundedCornerShape(9.dp))
                     .clip(RoundedCornerShape(9.dp))
