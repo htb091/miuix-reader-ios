@@ -14,6 +14,7 @@ import platform.Foundation.NSString
 import platform.Foundation.NSURL
 import platform.Foundation.NSUTF16StringEncoding
 import platform.Foundation.NSUTF8StringEncoding
+import platform.Foundation.NSUserDefaults
 import platform.Foundation.NSUserDomainMask
 import platform.Foundation.create
 import platform.Foundation.dataWithContentsOfFile
@@ -111,6 +112,13 @@ actual object PlatformBridge {
         val url = NSURL.URLWithString(urlString) ?: NSURL.fileURLWithPath(urlString)
         return copyIntoBooksDirectory(url)
     }
+
+    actual fun saveString(key: String, value: String) {
+        NSUserDefaults.standardUserDefaults.setObject(value, forKey = key)
+    }
+
+    actual fun loadString(key: String): String? =
+        NSUserDefaults.standardUserDefaults.stringForKey(key)
 
     actual fun currentTimeMillis(): Long = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
 

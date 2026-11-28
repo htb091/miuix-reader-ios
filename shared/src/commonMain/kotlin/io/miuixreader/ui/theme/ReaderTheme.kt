@@ -3,61 +3,89 @@ package io.miuixreader.ui.theme
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import io.miuixreader.engine.reader.ReaderParallaxPolicy
+import io.miuixreader.engine.reader.ReaderTapZoneMode
+import io.miuixreader.engine.reader.ReaderTransitionMode
+import kotlinx.serialization.Serializable
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.theme.darkColorScheme
 import top.yukonga.miuix.kmp.theme.lightColorScheme
 
+@Serializable
 enum class ReadingPalette(
     val displayName: String,
-    val background: Color,
-    val textColor: Color,
-    val secondaryText: Color,
+    val backgroundArgb: Long,
+    val textArgb: Long,
+    val secondaryTextArgb: Long,
     val isDark: Boolean,
 ) {
     PAPER_WHITE(
         displayName = "澎湃纸白",
-        background = Color(0xFFF7F7F7),
-        textColor = Color(0xFF1C1C1E),
-        secondaryText = Color(0xFF6E6E73),
+        backgroundArgb = 0xFFF7F7F7L,
+        textArgb = 0xFF1C1C1EL,
+        secondaryTextArgb = 0xFF6E6E73L,
         isDark = false,
     ),
     WARM_SEPIA(
         displayName = "暖黄羊皮",
-        background = Color(0xFFF4ECD8),
-        textColor = Color(0xFF3B2F23),
-        secondaryText = Color(0xFF7B6B58),
+        backgroundArgb = 0xFFF4ECD8L,
+        textArgb = 0xFF3B2F23L,
+        secondaryTextArgb = 0xFF7B6B58L,
         isDark = false,
     ),
     EYE_GREEN(
         displayName = "豆沙护眼",
-        background = Color(0xFFDCEAD8),
-        textColor = Color(0xFF233325),
-        secondaryText = Color(0xFF566B58),
+        backgroundArgb = 0xFFDCEAD8L,
+        textArgb = 0xFF233325L,
+        secondaryTextArgb = 0xFF566B58L,
         isDark = false,
     ),
     NIGHT_GRAY(
         displayName = "暗夜深灰",
-        background = Color(0xFF161618),
-        textColor = Color(0xFFC8C8CC),
-        secondaryText = Color(0xFF7D7D84),
+        backgroundArgb = 0xFF161618L,
+        textArgb = 0xFFC8C8CCL,
+        secondaryTextArgb = 0xFF7D7D84L,
         isDark = true,
     ),
     OLED_BLACK(
         displayName = "纯粹纯黑",
-        background = Color(0xFF000000),
-        textColor = Color(0xFFA8A8AD),
-        secondaryText = Color(0xFF66666C),
+        backgroundArgb = 0xFF000000L,
+        textArgb = 0xFFA8A8ADL,
+        secondaryTextArgb = 0xFF66666CL,
         isDark = true,
-    ),
+    );
+
+    val background: Color get() = Color(backgroundArgb)
+    val textColor: Color get() = Color(textArgb)
+    val secondaryText: Color get() = Color(secondaryTextArgb)
+
+    companion object {
+        fun fromIndex(index: Int): ReadingPalette =
+            entries.getOrElse(index) { WARM_SEPIA }
+    }
 }
 
+@Serializable
 data class ReaderSettings(
     val followSystemDark: Boolean = true,
     val forceDarkMode: Boolean = false,
+    val enableSoftGlowBlur: Boolean = true,
     val gridLayout: Boolean = true,
-    val landscapeDualColumnHint: Boolean = true,
-    val fontSizeSp: Float = 17f,
+    val bookshelfSortMode: Int = 0, // 0=最近阅读, 1=书名排序, 2=阅读进度
+    val transitionMode: ReaderTransitionMode = ReaderTransitionMode.PARALLAX,
+    val parallaxFraction: Float = ReaderParallaxPolicy.defaultMovementFraction,
+    val pageTurnDurationMs: Int = 280,
+    val tapZoneMode: ReaderTapZoneMode = ReaderTapZoneMode.CLASSIC,
+    val fontSizeSp: Float = 17.5f,
     val lineHeightMultiplier: Float = 1.65f,
+    val letterSpacingSp: Float = 0.4f,
+    val horizontalPaddingDp: Float = 18f,
+    val verticalPaddingDp: Float = 10f,
+    val paragraphGapEnabled: Boolean = true,
+    val firstLineIndent: Boolean = true,
+    val boldText: Boolean = false,
+    val showHeaderFooter: Boolean = true,
+    val warmGlowOverlayAlpha: Float = 0f,
     val palette: ReadingPalette = ReadingPalette.WARM_SEPIA,
     val webDavServerUrl: String = "https://dav.jianguoyun.com/dav/",
     val webDavAutoSyncProgress: Boolean = false,

@@ -1,5 +1,14 @@
 package io.miuixreader
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.width
@@ -35,9 +43,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.miuixreader.model.LegadoBookProgress
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.ImportedBookFile
 import io.miuixreader.platform.PlatformBridge
+import io.miuixreader.ui.miuix.HyperOsMotion
+import io.miuixreader.ui.miuix.MiuixFloatingCapsuleBottomBar
+import io.miuixreader.ui.miuix.miuixSoftGlowSurface
 import io.miuixreader.ui.sample.SampleBooks
 import io.miuixreader.ui.screens.BookshelfScreen
 import io.miuixreader.ui.screens.SettingsScreen
@@ -45,9 +57,21 @@ import io.miuixreader.ui.screens.StatsScreen
 import io.miuixreader.ui.screens.TxtReaderScreen
 import io.miuixreader.ui.theme.MiuixReaderTheme
 import io.miuixreader.ui.theme.ReaderSettings
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+
+private const val PREF_KEY_SETTINGS = "miuix_reader_settings_v2"
+private const val PREF_KEY_PROGRESS_MAP = "miuix_reader_progress_map_v1"
+
+private val AppJson = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+}
 
 private val CoverPalettePool = listOf(
     0xFF2B6DE9,
@@ -58,13 +82,56 @@ private val CoverPalettePool = listOf(
     0xFF319795,
 )
 
+private fun loadPersistedSettings(): ReaderSettings {
+    val raw = PlatformBridge.loadString(PREF_KEY_SETTINGS) ?: return ReaderSettings()
+    return runCatching { AppJson.decodeFromString<ReaderSettings>(raw) }
+        .getOrDefault(ReaderSettings())
+}
+
+private fun savePersistedSettings(settings: ReaderSettings) {
+    runCatching {
+        PlatformBridge.saveString(PREF_KEY_SETTINGS, AppJson.encodeToString(settings))
+    }
+}
+
+private fun loadPersistedProgressMap(): Map<String, LegadoBookProgress> {
+    val raw = PlatformBridge.loadString(PREF_KEY_PROGRESS_MAP) ?: return emptyMap()
+    return runCatching { AppJson.decodeFromString<Map<String, LegadoBookProgress>>(raw) }
+        .getOrDefault(emptyMap())
+}
+
+private fun savePersistedProgressMap(map: Map<String, LegadoBookProgress>) {
+    runCatching {
+        PlatformBridge.saveString(PREF_KEY_PROGRESS_MAP, AppJson.encodeToString(map))
+    }
+}
+
 @Composable
 fun MiuixReaderApp() {
-    var settings by remember { mutableStateOf(ReaderSettings()) }
-    var books by remember { mutableStateOf(SampleBooks.builtInSamples()) }
+    var settings by remember { mutableStateOf(loadPersistedSettings()) }
+    var progressMap by remember { mutableStateOf(loadPersistedProgressMap()) }
+
+    fun applyProgress(book: LocalBook): LocalBook {
+        val saved = progressMap[book.id] ?: return book
+        return book.copy(
+            durChapterIndex = saved.durChapterIndex,
+            durChapterPos = saved.durChapterPos,
+            durChapterTitle = saved.durChapterTitle ?: book.durChapterTitle,
+            durChapterTime = saved.durChapterTime,
+        )
+    }
+
+    var books by remember {
+        mutableStateOf(SampleBooks.builtInSamples().map { applyProgress(it) })
+    }
     var activeBookId by remember { mutableStateOf<String?>(null) }
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    fun updateSettings(next: ReaderSettings) {
+        settings = next
+        savePersistedSettings(next)
+    }
 
     fun mergeImportedFiles(files: List<ImportedBookFile>) {
         if (files.isEmpty()) return
@@ -73,8 +140,8 @@ fun MiuixReaderApp() {
             .filter { it.filePath !in existingPaths }
             .mapIndexed { idx, file ->
                 val cleanTitle = file.fileName.substringBeforeLast('.')
-                LocalBook(
-                    id = "local-${file.filePath.hashCode()}",
+                val rawBook = LocalBook(
+                    id = "local-${file.fileName}",
                     name = cleanTitle,
                     author = "本地文件",
                     format = file.format,
@@ -82,6 +149,7 @@ fun MiuixReaderApp() {
                     coverTintHex = CoverPalettePool[(books.size + idx) % CoverPalettePool.size],
                     durChapterTime = PlatformBridge.currentTimeMillis(),
                 )
+                applyProgress(rawBook)
             }
         if (additions.isNotEmpty()) {
             books = additions + books
@@ -103,114 +171,185 @@ fun MiuixReaderApp() {
     }
 
     MiuixReaderTheme(settings = settings) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MiuixTheme.colorScheme.background),
-        ) {
-            // SE 3 portrait: 375x667pt (ratio ~0.56); landscape 16:9: 667x375pt (ratio ~1.78)
-            val isLandscape16x9 = maxWidth > maxHeight
-            val activeBook = books.firstOrNull { it.id == activeBookId }
+        // Root Miuix Scaffold provides the global Overlay host for OverlayDropdownPreference & OverlayBottomSheet
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+        ) { _ ->
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MiuixTheme.colorScheme.background),
+            ) {
+                val isLandscape16x9 = maxWidth > maxHeight
+                val activeBook = books.firstOrNull { it.id == activeBookId }
 
-            if (activeBook != null) {
-                TxtReaderScreen(
-                    book = activeBook,
-                    settings = settings,
-                    isLandscape16x9 = isLandscape16x9,
-                    onUpdateSettings = { settings = it },
-                    onProgressChanged = { chIdx, chTitle, total ->
-                        books = books.map { item ->
-                            if (item.id == activeBook.id) {
-                                item.copy(
-                                    durChapterIndex = chIdx,
-                                    durChapterTitle = chTitle,
-                                    totalChapters = total,
-                                    durChapterTime = PlatformBridge.currentTimeMillis(),
+                // Nonlinear spatial transition between Bookshelf <-> Reader
+                AnimatedContent(
+                    targetState = activeBook,
+                    contentKey = { it?.id ?: "__HOME__" },
+                    transitionSpec = {
+                        if (targetState != null) {
+                            // Entering Reader: fast nonlinear zoom + fade from book cover
+                            (fadeIn(tween(260, easing = HyperOsMotion.EaseOutQuint)) +
+                                scaleIn(
+                                    initialScale = 0.94f,
+                                    animationSpec = tween(300, easing = HyperOsMotion.EaseOutQuint),
+                                ))
+                                .togetherWith(
+                                    fadeOut(tween(200)) +
+                                        scaleOut(targetScale = 0.97f, animationSpec = tween(220)),
                                 )
-                            } else {
-                                item
-                            }
+                        } else {
+                            // Returning to Bookshelf: silky HyperOS pull-back
+                            (fadeIn(tween(260, easing = HyperOsMotion.EaseOutQuint)) +
+                                scaleIn(
+                                    initialScale = 0.97f,
+                                    animationSpec = tween(280, easing = HyperOsMotion.EaseOutQuint),
+                                ))
+                                .togetherWith(
+                                    fadeOut(tween(200)) +
+                                        slideOutHorizontally(tween(240, easing = HyperOsMotion.EaseOutQuint)) { it / 6 },
+                                )
                         }
                     },
-                    onBack = { activeBookId = null },
-                )
-            } else {
-                val navItems = listOf(
-                    "书架" to "书",
-                    "统计" to "记",
-                    "设置" to "设",
-                )
-
-                val pageContent: @Composable (Modifier) -> Unit = { contentMod ->
-                    when (selectedTab) {
-                        0 -> BookshelfScreen(
-                            books = books,
+                    label = "rootReaderNavigation",
+                ) { currentOpenBook ->
+                    if (currentOpenBook != null) {
+                        TxtReaderScreen(
+                            book = currentOpenBook,
+                            settings = settings,
                             isLandscape16x9 = isLandscape16x9,
-                            gridLayout = settings.gridLayout,
-                            statusMessage = statusMessage,
-                            onToggleLayout = {
-                                settings = settings.copy(gridLayout = !settings.gridLayout)
-                            },
-                            onImportBook = {
-                                PlatformBridge.pickLocalBook { imported ->
-                                    if (imported != null) {
-                                        mergeImportedFiles(listOf(imported))
-                                        statusMessage = "已导入：${imported.fileName}"
+                            onUpdateSettings = { updateSettings(it) },
+                            onProgressChanged = { chIdx, charOffset, chTitle, total ->
+                                val now = PlatformBridge.currentTimeMillis()
+                                val updatedProgress = LegadoBookProgress(
+                                    name = currentOpenBook.name,
+                                    author = currentOpenBook.author,
+                                    durChapterIndex = chIdx,
+                                    durChapterPos = charOffset,
+                                    durChapterTime = now,
+                                    durChapterTitle = chTitle,
+                                )
+                                val nextMap = progressMap + (currentOpenBook.id to updatedProgress)
+                                progressMap = nextMap
+                                savePersistedProgressMap(nextMap)
+
+                                books = books.map { item ->
+                                    if (item.id == currentOpenBook.id) {
+                                        item.copy(
+                                            durChapterIndex = chIdx,
+                                            durChapterPos = charOffset,
+                                            durChapterTitle = chTitle,
+                                            totalChapters = total,
+                                            durChapterTime = now,
+                                        )
+                                    } else {
+                                        item
                                     }
                                 }
                             },
-                            onOpenBook = { book ->
-                                statusMessage = null
-                                activeBookId = book.id
-                            },
-                            modifier = contentMod,
+                            onBack = { activeBookId = null },
                         )
+                    } else {
+                        val navItems = listOf(
+                            "书架" to "书",
+                            "统计" to "记",
+                            "设置" to "设",
+                        )
+                        val sharedBackdrop = rememberLayerBackdrop()
 
-                        1 -> StatsScreen(
-                            books = books,
-                            modifier = contentMod,
-                        )
+                        val tabContent: @Composable (Modifier) -> Unit = { contentMod ->
+                            AnimatedContent(
+                                targetState = selectedTab,
+                                transitionSpec = {
+                                    val dir = if (targetState > initialState) 1 else -1
+                                    (fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
+                                        slideInHorizontally(tween(260, easing = HyperOsMotion.EaseOutQuint)) { dir * it / 16 })
+                                        .togetherWith(fadeOut(tween(150)))
+                                },
+                                label = "mainTabTransition",
+                                modifier = contentMod,
+                            ) { tab ->
+                                when (tab) {
+                                    0 -> BookshelfScreen(
+                                        books = books,
+                                        isLandscape16x9 = isLandscape16x9,
+                                        gridLayout = settings.gridLayout,
+                                        sortMode = settings.bookshelfSortMode,
+                                        blurEnabled = settings.enableSoftGlowBlur,
+                                        statusMessage = statusMessage,
+                                        sharedBackdrop = sharedBackdrop,
+                                        onToggleLayout = {
+                                            updateSettings(settings.copy(gridLayout = !settings.gridLayout))
+                                        },
+                                        onChangeSortMode = { mode ->
+                                            updateSettings(settings.copy(bookshelfSortMode = mode))
+                                        },
+                                        onImportBook = {
+                                            PlatformBridge.pickLocalBook { imported ->
+                                                if (imported != null) {
+                                                    mergeImportedFiles(listOf(imported))
+                                                    statusMessage = "已导入：${imported.fileName}"
+                                                }
+                                            }
+                                        },
+                                        onOpenBook = { book ->
+                                            statusMessage = null
+                                            activeBookId = book.id
+                                        },
+                                    )
 
-                        else -> SettingsScreen(
-                            settings = settings,
-                            onUpdateSettings = { settings = it },
-                            onRescanSandbox = {
-                                val scanned = PlatformBridge.scanSandboxBooks()
-                                mergeImportedFiles(scanned)
-                                statusMessage = "扫描完成，共发现 ${scanned.size} 个本地文件"
-                                selectedTab = 0
-                            },
-                            modifier = contentMod,
-                        )
-                    }
-                }
+                                    1 -> StatsScreen(
+                                        books = books,
+                                        blurEnabled = settings.enableSoftGlowBlur,
+                                        isLandscape16x9 = isLandscape16x9,
+                                        sharedBackdrop = sharedBackdrop,
+                                    )
 
-                if (isLandscape16x9) {
-                    // 16:9 Landscape: Left HyperOS Navigation Rail saves vertical height
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .windowInsetsPadding(WindowInsets.safeDrawing),
-                    ) {
-                        HyperOsSideRail(
-                            items = navItems,
-                            selectedIndex = selectedTab,
-                            onSelect = { selectedTab = it },
-                        )
-                        pageContent(Modifier.weight(1f).fillMaxHeight())
-                    }
-                } else {
-                    // SE 3 9:16 Portrait: Compact bottom HyperOS Navigation Bar
-                    Scaffold(
-                        bottomBar = {
-                            HyperOsBottomBar(
-                                items = navItems,
-                                selectedIndex = selectedTab,
-                                onSelect = { selectedTab = it },
-                            )
-                        },
-                    ) { innerPadding ->
-                        pageContent(Modifier.fillMaxSize().padding(innerPadding))
+                                    else -> SettingsScreen(
+                                        settings = settings,
+                                        isLandscape16x9 = isLandscape16x9,
+                                        sharedBackdrop = sharedBackdrop,
+                                        onUpdateSettings = { updateSettings(it) },
+                                        onRescanSandbox = {
+                                            val scanned = PlatformBridge.scanSandboxBooks()
+                                            mergeImportedFiles(scanned)
+                                            statusMessage = "扫描完成，共发现 ${scanned.size} 个本地文件"
+                                            selectedTab = 0
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        if (isLandscape16x9) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .windowInsetsPadding(WindowInsets.safeDrawing),
+                            ) {
+                                HyperOsGlassSideRail(
+                                    items = navItems,
+                                    selectedIndex = selectedTab,
+                                    backdrop = sharedBackdrop,
+                                    blurEnabled = settings.enableSoftGlowBlur,
+                                    onSelect = { selectedTab = it },
+                                )
+                                tabContent(Modifier.weight(1f).fillMaxHeight())
+                            }
+                        } else {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                tabContent(Modifier.fillMaxSize())
+                                MiuixFloatingCapsuleBottomBar(
+                                    items = navItems,
+                                    selectedIndex = selectedTab,
+                                    backdrop = sharedBackdrop,
+                                    blurEnabled = settings.enableSoftGlowBlur,
+                                    onSelect = { selectedTab = it },
+                                    modifier = Modifier.align(Alignment.BottomCenter),
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -219,64 +358,11 @@ fun MiuixReaderApp() {
 }
 
 @Composable
-private fun HyperOsBottomBar(
+private fun HyperOsGlassSideRail(
     items: List<Pair<String, String>>,
     selectedIndex: Int,
-    onSelect: (Int) -> Unit,
-) {
-    Row(
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(MiuixTheme.colorScheme.surface)
-            .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-    ) {
-        items.forEachIndexed { index, (label, glyph) ->
-            val selected = index == selectedIndex
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(
-                        if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.12f)
-                        else Color.Transparent,
-                    )
-                    .clickable { onSelect(index) }
-                    .padding(vertical = 6.dp),
-            ) {
-                Text(
-                    text = glyph,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = if (selected) {
-                        MiuixTheme.colorScheme.primary
-                    } else {
-                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
-                    },
-                )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = label,
-                    fontSize = 11.sp,
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (selected) {
-                        MiuixTheme.colorScheme.primary
-                    } else {
-                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
-                    },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun HyperOsSideRail(
-    items: List<Pair<String, String>>,
-    selectedIndex: Int,
+    backdrop: LayerBackdrop?,
+    blurEnabled: Boolean,
     onSelect: (Int) -> Unit,
 ) {
     Column(
@@ -284,9 +370,16 @@ private fun HyperOsSideRail(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
             .fillMaxHeight()
-            .width(76.dp)
-            .background(MiuixTheme.colorScheme.surface)
-            .padding(horizontal = 8.dp, vertical = 12.dp),
+            .padding(start = 8.dp, top = 10.dp, bottom = 10.dp)
+            .width(72.dp)
+            .miuixSoftGlowSurface(
+                backdrop = backdrop,
+                shape = RoundedCornerShape(22.dp),
+                blurRadius = 24f,
+                blurEnabled = blurEnabled,
+                elevation = 10.dp,
+            )
+            .padding(horizontal = 6.dp, vertical = 10.dp),
     ) {
         items.forEachIndexed { index, (label, glyph) ->
             val selected = index == selectedIndex
@@ -309,7 +402,7 @@ private fun HyperOsSideRail(
                     color = if (selected) {
                         MiuixTheme.colorScheme.primary
                     } else {
-                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
+                        MiuixTheme.colorScheme.onSurfaceVariantSummary
                     },
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -320,7 +413,7 @@ private fun HyperOsSideRail(
                     color = if (selected) {
                         MiuixTheme.colorScheme.primary
                     } else {
-                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
+                        MiuixTheme.colorScheme.onSurfaceVariantSummary
                     },
                 )
             }
