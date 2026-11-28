@@ -137,7 +137,7 @@ fun BookshelfScreen(
                         Text(
                             text = "点击右上角「+ 导入」选取本地 TXT / EPUB",
                             fontSize = 13.sp,
-                            color = MiuixTheme.colorScheme.onSurfaceVariant,
+                            color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f),
                         )
                     }
                 }
@@ -303,7 +303,7 @@ private fun BookGridItem(
         Text(
             text = book.durChapterTitle.ifBlank { "共 ${book.totalChapters} 章" },
             fontSize = 10.sp,
-            color = MiuixTheme.colorScheme.onSurfaceVariant,
+            color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -355,7 +355,7 @@ private fun BookListItem(
                 Text(
                     text = "${book.author.ifBlank { "本地导入" }} · 共 ${book.totalChapters} 章",
                     fontSize = 12.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariant,
+                    color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f),
                     maxLines = 1,
                 )
                 Spacer(modifier = Modifier.height(4.dp))

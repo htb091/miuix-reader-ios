@@ -196,7 +196,7 @@ actual object PlatformBridge {
         val scenes = UIApplication.sharedApplication.connectedScenes
         val windowScene = scenes.firstOrNull { it is UIWindowScene } as? UIWindowScene
         val keyWindow = windowScene?.windows?.firstOrNull {
-            (it as? UIWindow)?.isKeyWindow == true
+            (it as? UIWindow)?.isKeyWindow() == true
         } as? UIWindow ?: (windowScene?.windows?.firstOrNull() as? UIWindow)
 
         var controller = keyWindow?.rootViewController

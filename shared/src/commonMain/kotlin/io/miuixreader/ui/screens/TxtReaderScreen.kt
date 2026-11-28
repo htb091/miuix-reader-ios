@@ -424,7 +424,7 @@ fun TxtReaderScreen(
                                     color = if (selected) {
                                         MiuixTheme.colorScheme.primary
                                     } else {
-                                        MiuixTheme.colorScheme.onSurfaceVariant
+                                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
                                     },
                                 )
                             }

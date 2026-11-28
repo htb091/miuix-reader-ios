@@ -83,7 +83,7 @@ fun StatsScreen(
                     Text(
                         text = "数据结构已对齐 HapeLee/legado-with-MD3 的 readRecord.json 与 bookProgress 协议，M4 阶段接入 WebDAV 后可自动汇总安卓与 iPhone SE 3 双端阅读记录。",
                         fontSize = 13.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariant,
+                        color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f),
                     )
                 }
             }
@@ -103,7 +103,7 @@ private fun StatTile(
             Text(
                 text = title,
                 fontSize = 11.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariant,
+                color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f),
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
@@ -115,7 +115,7 @@ private fun StatTile(
             Text(
                 text = unit,
                 fontSize = 11.sp,
-                color = MiuixTheme.colorScheme.onSurfaceVariant,
+                color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f),
             )
         }
     }
@@ -222,7 +222,7 @@ fun SettingsScreen(
                     Text(
                         text = "基于 compose-miuix-ui/miuix 0.9.4 + Kotlin Multiplatform 构建，专为 iPhone SE 3 16:9 与巨魔（TrollStore）永久侧载优化。",
                         fontSize = 12.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariant,
+                        color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f),
                     )
                 }
             }
@@ -237,7 +237,7 @@ private fun SectionLabel(text: String) {
         text = text,
         fontSize = 12.sp,
         fontWeight = FontWeight.Medium,
-        color = MiuixTheme.colorScheme.onSurfaceVariant,
+        color = MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f),
         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
     )
 }

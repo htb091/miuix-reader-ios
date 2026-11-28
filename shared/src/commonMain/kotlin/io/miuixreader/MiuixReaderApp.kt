@@ -254,7 +254,7 @@ private fun HyperOsBottomBar(
                     color = if (selected) {
                         MiuixTheme.colorScheme.primary
                     } else {
-                        MiuixTheme.colorScheme.onSurfaceVariant
+                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
                     },
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -265,7 +265,7 @@ private fun HyperOsBottomBar(
                     color = if (selected) {
                         MiuixTheme.colorScheme.primary
                     } else {
-                        MiuixTheme.colorScheme.onSurfaceVariant
+                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
                     },
                 )
             }
@@ -309,7 +309,7 @@ private fun HyperOsSideRail(
                     color = if (selected) {
                         MiuixTheme.colorScheme.primary
                     } else {
-                        MiuixTheme.colorScheme.onSurfaceVariant
+                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
                     },
                 )
                 Spacer(modifier = Modifier.height(2.dp))
@@ -320,7 +320,7 @@ private fun HyperOsSideRail(
                     color = if (selected) {
                         MiuixTheme.colorScheme.primary
                     } else {
-                        MiuixTheme.colorScheme.onSurfaceVariant
+                        MiuixTheme.colorScheme.onSurface.copy(alpha = 0.62f)
                     },
                 )
             }
