@@ -15,6 +15,7 @@ expect object PlatformBridge {
     fun readTxtFile(filePath: String): String?
     fun importExternalUrl(urlString: String): ImportedBookFile?
     fun setOpenInListener(listener: ((ImportedBookFile) -> Unit)?)
+    fun updateStatusBarStyle(darkIcons: Boolean)
     fun saveString(key: String, value: String)
     fun loadString(key: String): String?
     fun currentTimeMillis(): Long

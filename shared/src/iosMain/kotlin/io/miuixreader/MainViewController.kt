@@ -11,3 +11,7 @@ fun MainViewController(): UIViewController = ComposeUIViewController {
 fun handleOpenInUrl(urlString: String) {
     PlatformBridge.notifyOpenInUrl(urlString)
 }
+
+fun registerStatusBarHandler(handler: (Boolean) -> Unit) {
+    PlatformBridge.setStatusBarStyleHandler(handler)
+}

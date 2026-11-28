@@ -171,6 +171,12 @@ fun MiuixReaderApp() {
     }
 
     MiuixReaderTheme(settings = settings) {
+        val isAppDark = MiuixTheme.colorScheme.background.red < 0.3f
+        LaunchedEffect(activeBookId, isAppDark) {
+            if (activeBookId == null) {
+                PlatformBridge.updateStatusBarStyle(darkIcons = !isAppDark)
+            }
+        }
         // Root Miuix Scaffold provides the global Overlay host for OverlayDropdownPreference & OverlayBottomSheet
         Scaffold(
             modifier = Modifier.fillMaxSize(),

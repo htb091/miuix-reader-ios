@@ -17,21 +17,26 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -61,12 +66,12 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.miuixreader.engine.reader.PaginatedPage
 import io.miuixreader.engine.reader.PaginationSpec
 import io.miuixreader.engine.reader.ReaderCoverShadowPolicy
-import io.miuixreader.engine.reader.ReaderPageTransform
 import io.miuixreader.engine.reader.ReaderPageTransition
 import io.miuixreader.engine.reader.ReaderPageTransitionPolicy
 import io.miuixreader.engine.reader.ReaderParallaxPolicy
@@ -74,7 +79,6 @@ import io.miuixreader.engine.reader.ReaderTapZoneMode
 import io.miuixreader.engine.reader.ReaderTransitionMode
 import io.miuixreader.engine.reader.ReaderTurnDirection
 import io.miuixreader.engine.reader.TextPaginator
-import io.miuixreader.engine.reader.transforms
 import io.miuixreader.engine.txt.LegadoTxtTocEngine
 import io.miuixreader.model.BookFormat
 import io.miuixreader.model.LocalBook
@@ -89,13 +93,12 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.TabRow
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
 import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 @Composable
@@ -139,9 +142,14 @@ fun TxtReaderScreen(
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
     val textMeasurer = rememberTextMeasurer()
-    val readerBackdrop = rememberLayerBackdrop()
 
     val palette = settings.palette
+
+    // Sync iOS 16 status bar text color (white icons on dark themes, dark icons on light themes)
+    LaunchedEffect(palette.isDark) {
+        PlatformBridge.updateStatusBarStyle(darkIcons = !palette.isDark)
+    }
+
     val bodyStyle = remember(
         settings.fontSizeSp,
         settings.lineHeightMultiplier,
@@ -158,30 +166,32 @@ fun TxtReaderScreen(
         )
     }
 
-    // Active drag / animated page turn state
-    var activeTransition by remember { mutableStateOf(ReaderPageTransition()) }
+    // Zero-Recomposition 60fps Drag State:
+    // `activeDirection` only flips on drag start/end; `dragOffsetState` is ONLY read inside
+    // `Modifier.graphicsLayer` and `Canvas` (Draw phase), so BookPageSheetContent NEVER recomposes mid-turn!
+    var activeDirection by remember { mutableStateOf<ReaderTurnDirection?>(null) }
+    val dragOffsetState = remember { mutableFloatStateOf(0f) }
     var isSettling by remember { mutableStateOf(false) }
     val settleAnim = remember { Animatable(0f) }
 
+    // Full edge-to-edge root Box: NO outer windowInsetsPadding so page turn & shadow flow THROUGH the status bar!
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(palette.background),
     ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .layerBackdrop(readerBackdrop),
-        ) {
+        val statusBarTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+        val navBarBottomDp = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
             val viewportWidthPx = with(density) { maxWidth.toPx() }
-            val viewportHeightPx = with(density) { maxHeight.toPx() }
             val effectiveHorizontalPadDp = if (isLandscape16x9) {
                 ((maxWidth.value - 560f) / 2f).coerceAtLeast(settings.horizontalPaddingDp)
             } else {
                 settings.horizontalPaddingDp
             }
-            val chromeReserveDp = if (settings.showHeaderFooter) 52f else 12f
+            val chromeReserveDp = (if (settings.showHeaderFooter) 52f else 12f) +
+                statusBarTopDp.value + navBarBottomDp.value
             val contentWidthPx = with(density) {
                 (maxWidth.value - effectiveHorizontalPadDp * 2f).coerceAtLeast(120f).dp.toPx().toInt()
             }
@@ -202,51 +212,39 @@ fun TxtReaderScreen(
                 boldText = settings.boldText,
             )
 
-            // Paginate current chapter + adjacent neighbor chapters for seamless cross-chapter Parallax turns
-            val currentPages = remember(fullText, chapters, currentChapterIdx, paginationSpec, bodyStyle) {
-                val ch = chapters.getOrNull(currentChapterIdx) ?: return@remember emptyList()
-                TextPaginator.paginateChapter(
-                    textMeasurer = textMeasurer,
-                    chapterIndex = currentChapterIdx,
-                    chapterTitle = ch.title,
-                    rawChapterText = LegadoTxtTocEngine.sliceChapterText(fullText, ch),
-                    bodyStyle = bodyStyle,
-                    spec = paginationSpec,
-                    firstPageHeaderReservePx = firstPageHeaderReservePx,
-                )
+            // In-memory per-spec chapter pagination cache: prevents re-measuring TextMeasurer on every turn
+            val chapterCache = remember(fullText, chapters, paginationSpec, bodyStyle) {
+                mutableMapOf<Int, List<PaginatedPage>>()
             }
 
-            val prevChapterLastPage = remember(fullText, chapters, currentChapterIdx, currentPageInChapter, paginationSpec, bodyStyle) {
-                if (currentPageInChapter > 0 || currentChapterIdx <= 0) return@remember null
-                val ch = chapters.getOrNull(currentChapterIdx - 1) ?: return@remember null
-                TextPaginator.paginateChapter(
-                    textMeasurer = textMeasurer,
-                    chapterIndex = currentChapterIdx - 1,
-                    chapterTitle = ch.title,
-                    rawChapterText = LegadoTxtTocEngine.sliceChapterText(fullText, ch),
-                    bodyStyle = bodyStyle,
-                    spec = paginationSpec,
-                    firstPageHeaderReservePx = firstPageHeaderReservePx,
-                ).lastOrNull()
-            }
-
-            val nextChapterFirstPage = remember(fullText, chapters, currentChapterIdx, currentPageInChapter, currentPages.size, paginationSpec, bodyStyle) {
-                if (currentPageInChapter < currentPages.lastIndex || currentChapterIdx >= chapters.lastIndex) {
-                    return@remember null
+            fun getChapterPages(chIdx: Int): List<PaginatedPage> {
+                if (chIdx !in chapters.indices) return emptyList()
+                return chapterCache.getOrPut(chIdx) {
+                    val ch = chapters[chIdx]
+                    TextPaginator.paginateChapter(
+                        textMeasurer = textMeasurer,
+                        chapterIndex = chIdx,
+                        chapterTitle = ch.title,
+                        rawChapterText = LegadoTxtTocEngine.sliceChapterText(fullText, ch),
+                        bodyStyle = bodyStyle,
+                        spec = paginationSpec,
+                        firstPageHeaderReservePx = firstPageHeaderReservePx,
+                    )
                 }
-                val ch = chapters.getOrNull(currentChapterIdx + 1) ?: return@remember null
-                TextPaginator.paginateChapter(
-                    textMeasurer = textMeasurer,
-                    chapterIndex = currentChapterIdx + 1,
-                    chapterTitle = ch.title,
-                    rawChapterText = LegadoTxtTocEngine.sliceChapterText(fullText, ch),
-                    bodyStyle = bodyStyle,
-                    spec = paginationSpec,
-                    firstPageHeaderReservePx = firstPageHeaderReservePx,
-                ).firstOrNull()
             }
 
-            // Reconcile page index when entering a chapter or resizing typography
+            val currentPages = remember(chapterCache, currentChapterIdx) {
+                getChapterPages(currentChapterIdx)
+            }
+
+            val prevChapterLastPage = remember(chapterCache, currentChapterIdx) {
+                if (currentChapterIdx > 0) getChapterPages(currentChapterIdx - 1).lastOrNull() else null
+            }
+
+            val nextChapterFirstPage = remember(chapterCache, currentChapterIdx) {
+                if (currentChapterIdx < chapters.lastIndex) getChapterPages(currentChapterIdx + 1).firstOrNull() else null
+            }
+
             LaunchedEffect(currentChapterIdx, currentPages) {
                 if (currentPages.isEmpty()) return@LaunchedEffect
                 when {
@@ -283,7 +281,6 @@ fun TxtReaderScreen(
                 nextChapterFirstPage
             }
 
-            // Report reading progress back to app + persistence
             LaunchedEffect(currentChapterIdx, safePageIdx, currentPage?.startCharOffset, chapters.size) {
                 val chTitle = chapters.getOrNull(currentChapterIdx)?.title ?: ""
                 onProgressChanged(
@@ -336,6 +333,8 @@ fun TxtReaderScreen(
                 )
                 coroutineScope.launch {
                     isSettling = true
+                    activeDirection = direction
+                    dragOffsetState.floatValue = 0f
                     settleAnim.snapTo(0f)
                     settleAnim.animateTo(
                         targetValue = targetOffset,
@@ -344,21 +343,16 @@ fun TxtReaderScreen(
                             easing = HyperOsMotion.PageSettleEasing,
                         ),
                     ) {
-                        activeTransition = ReaderPageTransition(
-                            direction = direction,
-                            offsetPx = value,
-                            pageExtentPx = viewportWidthPx,
-                            dragging = true,
-                        )
+                        dragOffsetState.floatValue = value
                     }
                     commitTurn(direction)
-                    activeTransition = ReaderPageTransition()
+                    dragOffsetState.floatValue = 0f
+                    activeDirection = null
                     isSettling = false
                 }
             }
 
             if (settings.transitionMode == ReaderTransitionMode.SCROLL) {
-                // Continuous vertical chapter scrolling mode
                 val scrollState = rememberScrollState()
                 LaunchedEffect(currentChapterIdx) { scrollState.scrollTo(0) }
                 val ch = chapters.getOrNull(currentChapterIdx)
@@ -378,6 +372,7 @@ fun TxtReaderScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
                         .pointerInput(Unit) {
                             detectTapGestures { showHud = !showHud }
                         },
@@ -408,10 +403,7 @@ fun TxtReaderScreen(
                                 color = palette.textColor,
                             )
                             Spacer(modifier = Modifier.height(14.dp))
-                            Text(
-                                text = chapterText,
-                                style = bodyStyle,
-                            )
+                            Text(text = chapterText, style = bodyStyle)
                             Spacer(modifier = Modifier.height(28.dp))
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -435,11 +427,9 @@ fun TxtReaderScreen(
                     }
                 }
             } else {
-                // Paginated Interactive Page-Turn Surface (PARALLAX / COVER / SLIDE / FADE / NONE)
-                val transforms = activeTransition.transforms(
-                    mode = settings.transitionMode,
-                    parallaxFraction = settings.parallaxFraction,
-                )
+                // Full-screen edge-to-edge 60fps Paginated Page-Turn Surface (synchronizes THROUGH status bar!)
+                val mode = settings.transitionMode
+                val parallaxFraction = settings.parallaxFraction
 
                 Box(
                     modifier = Modifier
@@ -447,7 +437,7 @@ fun TxtReaderScreen(
                         .clipToBounds()
                         .pointerInput(
                             settings.tapZoneMode,
-                            settings.transitionMode,
+                            mode,
                             currentChapterIdx,
                             safePageIdx,
                             currentPages.size,
@@ -482,7 +472,7 @@ fun TxtReaderScreen(
                             }
                         }
                         .pointerInput(
-                            settings.transitionMode,
+                            mode,
                             settings.pageTurnDurationMs,
                             currentChapterIdx,
                             safePageIdx,
@@ -502,6 +492,7 @@ fun TxtReaderScreen(
                                     lockedDirection = null
                                     totalDelta = 0f
                                     lastDelta = 0f
+                                    dragOffsetState.floatValue = 0f
                                     velocityTracker.resetTracking()
                                 },
                                 onHorizontalDrag = { change, dragAmount ->
@@ -511,39 +502,54 @@ fun TxtReaderScreen(
                                     totalDelta += dragAmount
                                     if (dragAmount != 0f) lastDelta = dragAmount
                                     if (lockedDirection == null && totalDelta != 0f) {
-                                        lockedDirection = if (totalDelta > 0f) {
+                                        val dir = if (totalDelta > 0f) {
                                             ReaderTurnDirection.PREVIOUS
                                         } else {
                                             ReaderTurnDirection.NEXT
                                         }
+                                        val canMove = if (dir == ReaderTurnDirection.PREVIOUS) {
+                                            previousPage != null
+                                        } else {
+                                            nextPage != null
+                                        }
+                                        if (canMove) {
+                                            lockedDirection = dir
+                                            activeDirection = dir
+                                        }
                                     }
-                                    activeTransition = ReaderPageTransitionPolicy.drag(
-                                        deltaPx = totalDelta,
-                                        pageExtentPx = viewportWidthPx,
-                                        hasPrevious = previousPage != null,
-                                        hasNext = nextPage != null,
-                                        lockedDirection = lockedDirection,
-                                    )
+                                    val dir = lockedDirection ?: return@detectHorizontalDragGestures
+                                    dragOffsetState.floatValue = when (dir) {
+                                        ReaderTurnDirection.PREVIOUS -> totalDelta.coerceIn(0f, viewportWidthPx)
+                                        ReaderTurnDirection.NEXT -> totalDelta.coerceIn(-viewportWidthPx, 0f)
+                                    }
                                 },
                                 onDragCancel = {
                                     if (isSettling) return@detectHorizontalDragGestures
-                                    val snap = activeTransition
+                                    val startVal = dragOffsetState.floatValue
                                     coroutineScope.launch {
                                         isSettling = true
-                                        settleAnim.snapTo(snap.offsetPx)
+                                        settleAnim.snapTo(startVal)
                                         settleAnim.animateTo(
                                             targetValue = 0f,
                                             animationSpec = tween(180, easing = HyperOsMotion.PageSettleEasing),
                                         ) {
-                                            activeTransition = snap.copy(offsetPx = value)
+                                            dragOffsetState.floatValue = value
                                         }
-                                        activeTransition = ReaderPageTransition()
+                                        dragOffsetState.floatValue = 0f
+                                        activeDirection = null
                                         isSettling = false
                                     }
                                 },
                                 onDragEnd = {
                                     if (isSettling) return@detectHorizontalDragGestures
-                                    val snap = activeTransition
+                                    val dir = lockedDirection ?: return@detectHorizontalDragGestures
+                                    val curOffset = dragOffsetState.floatValue
+                                    val snap = ReaderPageTransition(
+                                        direction = dir,
+                                        offsetPx = curOffset,
+                                        pageExtentPx = viewportWidthPx,
+                                        dragging = true,
+                                    )
                                     val velocityX = velocityTracker.calculateVelocity().x
                                     val decision = ReaderPageTransitionPolicy.release(
                                         transition = snap,
@@ -551,8 +557,8 @@ fun TxtReaderScreen(
                                         lastDragDeltaPx = lastDelta,
                                     )
                                     val duration = ReaderPageTransitionPolicy.settleDurationMillis(
-                                        mode = settings.transitionMode,
-                                        currentOffsetPx = snap.offsetPx,
+                                        mode = mode,
+                                        currentOffsetPx = curOffset,
                                         targetOffsetPx = decision.targetOffsetPx,
                                         pageExtentPx = viewportWidthPx,
                                         baseDurationMillis = settings.pageTurnDurationMs,
@@ -560,7 +566,7 @@ fun TxtReaderScreen(
                                     coroutineScope.launch {
                                         isSettling = true
                                         if (duration > 0) {
-                                            settleAnim.snapTo(snap.offsetPx)
+                                            settleAnim.snapTo(curOffset)
                                             settleAnim.animateTo(
                                                 targetValue = decision.targetOffsetPx,
                                                 animationSpec = tween(
@@ -568,101 +574,198 @@ fun TxtReaderScreen(
                                                     easing = HyperOsMotion.PageSettleEasing,
                                                 ),
                                             ) {
-                                                activeTransition = snap.copy(offsetPx = value)
+                                                dragOffsetState.floatValue = value
                                             }
                                         }
-                                        if (decision.commit && snap.direction != null) {
-                                            commitTurn(snap.direction)
+                                        if (decision.commit) {
+                                            commitTurn(dir)
                                         }
-                                        activeTransition = ReaderPageTransition()
+                                        dragOffsetState.floatValue = 0f
+                                        activeDirection = null
                                         isSettling = false
                                     }
                                 },
                             )
                         },
                 ) {
-                    val renderSheet: @Composable (PaginatedPage, ReaderPageTransform) -> Unit = { page, tf ->
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    translationX = tf.translationX
-                                    alpha = tf.alpha
+                    val dir = activeDirection
+                    val currentOnTop = dir == ReaderTurnDirection.NEXT && mode != ReaderTransitionMode.FADE
+
+                    // Layer-only GPU transforms: reads `dragOffsetState.floatValue` ONLY in draw/layer phase!
+                    @Composable
+                    fun NextPageLayer() {
+                        if (dir == ReaderTurnDirection.NEXT && nextPage != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        val off = dragOffsetState.floatValue
+                                        val prog = (abs(off) / viewportWidthPx).coerceIn(0f, 1f)
+                                        when (mode) {
+                                            ReaderTransitionMode.PARALLAX ->
+                                                translationX = (viewportWidthPx + off) * parallaxFraction
+                                            ReaderTransitionMode.SLIDE ->
+                                                translationX = viewportWidthPx + off
+                                            ReaderTransitionMode.FADE ->
+                                                alpha = prog
+                                            else -> translationX = 0f
+                                        }
+                                    }
+                                    .background(palette.background),
+                            ) {
+                                BookPageSheetContent(
+                                    bookName = book.name,
+                                    page = nextPage,
+                                    totalChapters = chapters.size,
+                                    bodyStyle = bodyStyle,
+                                    settings = settings,
+                                    horizontalPadDp = effectiveHorizontalPadDp,
+                                )
+                                if (mode == ReaderTransitionMode.PARALLAX || mode == ReaderTransitionMode.COVER) {
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        val prog = (abs(dragOffsetState.floatValue) / viewportWidthPx).coerceIn(0f, 1f)
+                                        val maxDim = if (mode == ReaderTransitionMode.PARALLAX) 0.14f else 0.10f
+                                        val dim = ((1f - prog) * maxDim).coerceIn(0f, maxDim)
+                                        if (dim > 0.002f) {
+                                            drawRect(Color.Black.copy(alpha = dim))
+                                        }
+                                    }
                                 }
-                                .background(palette.background),
-                        ) {
-                            BookPageSheetContent(
-                                bookName = book.name,
-                                page = page,
-                                totalChapters = chapters.size,
-                                bodyStyle = bodyStyle,
-                                settings = settings,
-                                horizontalPadDp = effectiveHorizontalPadDp,
-                            )
-                            if (tf.dimAlpha > 0.001f) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color.Black.copy(alpha = tf.dimAlpha)),
+                            }
+                        }
+                    }
+
+                    @Composable
+                    fun CurrentPageLayer() {
+                        if (currentPage != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        val off = dragOffsetState.floatValue
+                                        val prog = (abs(off) / viewportWidthPx).coerceIn(0f, 1f)
+                                        when (dir) {
+                                            ReaderTurnDirection.NEXT -> when (mode) {
+                                                ReaderTransitionMode.PARALLAX,
+                                                ReaderTransitionMode.COVER,
+                                                ReaderTransitionMode.SLIDE,
+                                                -> translationX = off
+                                                ReaderTransitionMode.FADE -> alpha = 1f - prog * 0.35f
+                                                else -> Unit
+                                            }
+
+                                            ReaderTurnDirection.PREVIOUS -> when (mode) {
+                                                ReaderTransitionMode.PARALLAX -> translationX = off * parallaxFraction
+                                                ReaderTransitionMode.SLIDE -> translationX = off
+                                                ReaderTransitionMode.FADE -> alpha = 1f - prog * 0.35f
+                                                else -> Unit
+                                            }
+
+                                            null -> Unit
+                                        }
+                                    }
+                                    .background(palette.background),
+                            ) {
+                                BookPageSheetContent(
+                                    bookName = book.name,
+                                    page = currentPage,
+                                    totalChapters = chapters.size,
+                                    bodyStyle = bodyStyle,
+                                    settings = settings,
+                                    horizontalPadDp = effectiveHorizontalPadDp,
+                                )
+                                if (dir == ReaderTurnDirection.PREVIOUS &&
+                                    (mode == ReaderTransitionMode.PARALLAX || mode == ReaderTransitionMode.COVER)
+                                ) {
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        val prog = (abs(dragOffsetState.floatValue) / viewportWidthPx).coerceIn(0f, 1f)
+                                        val maxDim = if (mode == ReaderTransitionMode.PARALLAX) 0.14f else 0.10f
+                                        val dim = (prog * maxDim).coerceIn(0f, maxDim)
+                                        if (dim > 0.002f) {
+                                            drawRect(Color.Black.copy(alpha = dim))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    @Composable
+                    fun PreviousPageLayer() {
+                        if (dir == ReaderTurnDirection.PREVIOUS && previousPage != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        val off = dragOffsetState.floatValue
+                                        val prog = (abs(off) / viewportWidthPx).coerceIn(0f, 1f)
+                                        when (mode) {
+                                            ReaderTransitionMode.PARALLAX,
+                                            ReaderTransitionMode.COVER,
+                                            ReaderTransitionMode.SLIDE,
+                                            -> translationX = -viewportWidthPx + off
+                                            ReaderTransitionMode.FADE -> alpha = prog
+                                            else -> Unit
+                                        }
+                                    }
+                                    .background(palette.background),
+                            ) {
+                                BookPageSheetContent(
+                                    bookName = book.name,
+                                    page = previousPage,
+                                    totalChapters = chapters.size,
+                                    bodyStyle = bodyStyle,
+                                    settings = settings,
+                                    horizontalPadDp = effectiveHorizontalPadDp,
                                 )
                             }
                         }
                     }
 
-                    // Draw lower layer first, then upper layer + dynamic Legado edge shadow
-                    if (transforms.currentOnTop) {
-                        if (transforms.next != null && nextPage != null) {
-                            renderSheet(nextPage, transforms.next)
-                        }
-                        if (currentPage != null) {
-                            renderSheet(currentPage, transforms.current)
-                        }
+                    if (currentOnTop) {
+                        NextPageLayer()
+                        CurrentPageLayer()
                     } else {
-                        if (currentPage != null) {
-                            renderSheet(currentPage, transforms.current)
-                        }
-                        if (transforms.previous != null && previousPage != null) {
-                            renderSheet(previousPage, transforms.previous)
+                        CurrentPageLayer()
+                        PreviousPageLayer()
+                        if (mode == ReaderTransitionMode.FADE) {
+                            NextPageLayer()
                         }
                     }
 
-                    // Legado Parallax (18dp) / Cover (36dp) dynamic physical sheet shadow
-                    val dir = activeTransition.direction
-                    if (
-                        dir != null &&
-                        activeTransition.progress > 0f &&
-                        activeTransition.progress < 1f &&
-                        (settings.transitionMode == ReaderTransitionMode.PARALLAX ||
-                            settings.transitionMode == ReaderTransitionMode.COVER)
-                    ) {
-                        val isParallax = settings.transitionMode == ReaderTransitionMode.PARALLAX
+                    // Dynamic Legado Parallax (18dp) / Cover (36dp) edge shadow spanning y = 0..height (including status bar!)
+                    if (dir != null && (mode == ReaderTransitionMode.PARALLAX || mode == ReaderTransitionMode.COVER)) {
+                        val isParallax = mode == ReaderTransitionMode.PARALLAX
                         val shadowWidthPx = with(density) {
                             (if (isParallax) ReaderParallaxPolicy.shadowWidthDp else ReaderCoverShadowPolicy.widthDp).dp.toPx()
-                        }
-                        val edgeX = ReaderCoverShadowPolicy.edgePx(dir, activeTransition.offsetPx, viewportWidthPx)
-                        val fade = if (isParallax) {
-                            ReaderParallaxPolicy.shadowFade(dir, activeTransition.progress, viewportWidthPx, shadowWidthPx)
-                        } else {
-                            1f
                         }
                         val baseColor = Color(
                             if (isParallax) ReaderParallaxPolicy.shadowColorArgb else ReaderCoverShadowPolicy.colorArgb,
                         )
-
                         Canvas(modifier = Modifier.fillMaxSize()) {
-                            if (fade > 0.01f) {
-                                drawRect(
-                                    brush = Brush.horizontalGradient(
-                                        colors = listOf(
-                                            baseColor.copy(alpha = baseColor.alpha * fade),
-                                            Color.Transparent,
+                            val off = dragOffsetState.floatValue
+                            val prog = (abs(off) / viewportWidthPx).coerceIn(0f, 1f)
+                            if (prog > 0f && prog < 1f) {
+                                val edgeX = ReaderCoverShadowPolicy.edgePx(dir, off, viewportWidthPx)
+                                val fade = if (isParallax) {
+                                    ReaderParallaxPolicy.shadowFade(dir, prog, viewportWidthPx, shadowWidthPx)
+                                } else {
+                                    1f
+                                }
+                                if (fade > 0.01f) {
+                                    drawRect(
+                                        brush = Brush.horizontalGradient(
+                                            colors = listOf(
+                                                baseColor.copy(alpha = baseColor.alpha * fade),
+                                                Color.Transparent,
+                                            ),
+                                            startX = edgeX,
+                                            endX = edgeX + shadowWidthPx,
                                         ),
-                                        startX = edgeX,
-                                        endX = edgeX + shadowWidthPx,
-                                    ),
-                                    topLeft = Offset(edgeX, 0f),
-                                    size = Size(shadowWidthPx, size.height),
-                                )
+                                        topLeft = Offset(edgeX, 0f),
+                                        size = Size(shadowWidthPx, size.height),
+                                    )
+                                }
                             }
                         }
                     }
@@ -670,7 +773,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Optional eye-care warm soft-glow tint overlay
+        // Optional eye-care warm soft-glow tint overlay (full-bleed through status bar!)
         if (settings.warmGlowOverlayAlpha > 0.005f) {
             Box(
                 modifier = Modifier
@@ -679,7 +782,7 @@ fun TxtReaderScreen(
             )
         }
 
-        // Floating Miuix Soft-Glow Top HUD Bar
+        // Floating Miuix Soft-Glow Top HUD Bar (backdrop = null -> zero offscreen copy during page turns!)
         AnimatedVisibility(
             visible = showHud,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
@@ -697,12 +800,10 @@ fun TxtReaderScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 8.dp)
                     .miuixSoftGlowSurface(
-                        backdrop = readerBackdrop,
+                        backdrop = null,
                         shape = RoundedCornerShape(18.dp),
                         isDark = palette.isDark,
-                        tintColor = if (palette.isDark) Color(0xFF1F1F24) else Color.White,
-                        blurRadius = 24f,
-                        blurEnabled = settings.enableSoftGlowBlur,
+                        tintColor = if (palette.isDark) Color(0xFF202026) else Color(0xFFFAFAFC),
                         elevation = 12.dp,
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp),
@@ -737,7 +838,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Floating Miuix Soft-Glow Bottom HUD Bar with real Miuix Slider
+        // Floating Miuix Soft-Glow Bottom HUD Bar
         AnimatedVisibility(
             visible = showHud && !showTocSheet && !showCustomizeSheet,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
@@ -757,12 +858,10 @@ fun TxtReaderScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp)
                     .miuixSoftGlowSurface(
-                        backdrop = readerBackdrop,
+                        backdrop = null,
                         shape = RoundedCornerShape(22.dp),
                         isDark = palette.isDark,
-                        tintColor = if (palette.isDark) Color(0xFF1F1F24) else Color.White,
-                        blurRadius = 26f,
-                        blurEnabled = settings.enableSoftGlowBlur,
+                        tintColor = if (palette.isDark) Color(0xFF202026) else Color(0xFFFAFAFC),
                         elevation = 14.dp,
                     )
                     .padding(horizontal = 14.dp, vertical = 12.dp),
@@ -831,12 +930,13 @@ fun TxtReaderScreen(
         OverlayBottomSheet(
             show = showCustomizeSheet,
             title = "阅读界面与翻页设置",
+            insideMargin = DpSize(16.dp, 0.dp),
             onDismissRequest = { showCustomizeSheet = false },
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 18.dp),
+                    .padding(bottom = 12.dp),
             ) {
                 TabRow(
                     tabs = listOf("排版", "翻页", "界面", "分章"),
@@ -849,12 +949,12 @@ fun TxtReaderScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (isLandscape16x9) 220.dp else 330.dp)
-                        .verticalScroll(rememberScrollState()),
+                        .fillMaxHeight(if (isLandscape16x9) 0.58f else 0.52f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 16.dp),
                 ) {
                     when (customizeTab) {
                         0 -> {
-                            // Typography Tab
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 Column {
                                     SliderPreference(
@@ -920,7 +1020,6 @@ fun TxtReaderScreen(
                         }
 
                         1 -> {
-                            // Page Turn & Legado Parallax Tab
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 Column {
                                     OverlayDropdownPreference(
@@ -974,7 +1073,6 @@ fun TxtReaderScreen(
                         }
 
                         2 -> {
-                            // Visuals & Soft-Glow Theme Tab
                             Card(modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(14.dp)) {
                                     Text(
@@ -1034,12 +1132,6 @@ fun TxtReaderScreen(
                                         checked = settings.showHeaderFooter,
                                         onCheckedChange = { onUpdateSettings(settings.copy(showHeaderFooter = it)) },
                                     )
-                                    SwitchPreference(
-                                        title = "Miuix 柔光毛玻璃悬浮栏",
-                                        summary = "实时采样正文背景渲染 HyperOS 柔光材质",
-                                        checked = settings.enableSoftGlowBlur,
-                                        onCheckedChange = { onUpdateSettings(settings.copy(enableSoftGlowBlur = it)) },
-                                    )
                                     SliderPreference(
                                         value = settings.warmGlowOverlayAlpha,
                                         onValueChange = {
@@ -1054,7 +1146,6 @@ fun TxtReaderScreen(
                         }
 
                         else -> {
-                            // Legado TXT TOC Rule Picker Tab
                             val ruleItems = listOf("自动智能匹配（推荐）") +
                                 LegadoTxtTocEngine.defaultRules.map { it.name }
                             val selectedRuleIndex = if (selectedRuleId <= 0L) {
@@ -1088,18 +1179,24 @@ fun TxtReaderScreen(
             }
         }
 
-        // Authentic Miuix OverlayBottomSheet: Chapter TOC
+        // Fixed Full-Height TOC OverlayBottomSheet (reaches bottom cleanly, auto-scrolls to current chapter)
         OverlayBottomSheet(
             show = showTocSheet,
             title = "目录 · 共 ${chapters.size} 章",
+            insideMargin = DpSize(16.dp, 0.dp),
+            defaultWindowInsetsPadding = false,
             onDismissRequest = { showTocSheet = false },
         ) {
+            val tocListState = rememberLazyListState(
+                initialFirstVisibleItemIndex = (currentChapterIdx - 3).coerceAtLeast(0),
+            )
             LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                state = tocListState,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = navBarBottomDp + 28.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (isLandscape16x9) 240.dp else 390.dp)
-                    .padding(bottom = 16.dp),
+                    .fillMaxHeight(if (isLandscape16x9) 0.76f else 0.68f),
             ) {
                 items(chapters, key = { it.index }) { chapter ->
                     val isCurrent = chapter.index == currentChapterIdx
@@ -1118,11 +1215,11 @@ fun TxtReaderScreen(
                                 showTocSheet = false
                                 showHud = false
                             }
-                            .padding(horizontal = 12.dp, vertical = 11.dp),
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
                     ) {
                         Text(
                             text = chapter.title,
-                            fontSize = 13.sp,
+                            fontSize = 14.sp,
                             fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
                             color = if (isCurrent) {
                                 MiuixTheme.colorScheme.primary
@@ -1149,7 +1246,12 @@ private fun BookPageSheetContent(
     horizontalPadDp: Float,
 ) {
     val palette = settings.palette
-    Column(modifier = Modifier.fillMaxSize()) {
+    // Inner content respects status bar & bottom safe area, while parent sheet fills y = 0..height!
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing),
+    ) {
         if (settings.showHeaderFooter) {
             ReaderHeaderRow(
                 chapterTitle = page.chapterTitle,

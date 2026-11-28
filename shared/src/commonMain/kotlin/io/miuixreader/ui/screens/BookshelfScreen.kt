@@ -1,11 +1,5 @@
 package io.miuixreader.ui.screens
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,20 +10,27 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,21 +43,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.miuixreader.model.LocalBook
-import io.miuixreader.ui.miuix.HyperOsMotion
 import io.miuixreader.ui.miuix.MiuixAnchoredPopupMenu
-import io.miuixreader.ui.miuix.MiuixProgressiveTopBar
+import io.miuixreader.ui.miuix.MiuixMorphingTopBar
 import io.miuixreader.ui.miuix.hyperOsPressScale
 import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.TabRow
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.rememberTopAppBarState
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
@@ -81,9 +79,21 @@ fun BookshelfScreen(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showSortPopup by remember { mutableStateOf(false) }
 
-    val topBarState = rememberTopAppBarState()
-    val scrollBehavior = MiuixScrollBehavior(topBarState)
     val localBackdrop = sharedBackdrop ?: rememberLayerBackdrop()
+    val density = LocalDensity.current
+    val collapseRangePx = with(density) { 52.dp.toPx() }
+    val statusBarTopDp = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+
+    val gridState = rememberLazyGridState()
+    val listState = rememberLazyListState()
+
+    val collapseFraction by remember(gridLayout) {
+        derivedStateOf {
+            val firstIdx = if (gridLayout) gridState.firstVisibleItemIndex else listState.firstVisibleItemIndex
+            val offsetPx = if (gridLayout) gridState.firstVisibleItemScrollOffset else listState.firstVisibleItemScrollOffset
+            if (firstIdx > 0) 1f else (offsetPx / collapseRangePx).coerceIn(0f, 1f)
+        }
+    }
 
     val sortedBooks = remember(books, sortMode) {
         when (sortMode) {
@@ -101,70 +111,50 @@ fun BookshelfScreen(
         }
     }
 
-    val topContentPadding = if (isLandscape16x9) 96.dp else 132.dp
+    // Exact clearance for expanded MiuixMorphingTopBar (48dp bar + 52dp large title/subtitle + 4dp gap)
+    val topContentPadding = statusBarTopDp + 104.dp
     val bottomContentPadding = if (isLandscape16x9) 24.dp else 94.dp
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(MiuixTheme.colorScheme.background)
-            .nestedScroll(scrollBehavior.nestedScrollConnection),
-    ) {
-        // Scrollable content captured into LayerBackdrop for real Miuix progressive top/bottom blur
+    Box(modifier = modifier.fillMaxSize()) {
+        // IMPORTANT: `.layerBackdrop(localBackdrop)` placed BEFORE `.background(...)` records an
+        // OPAQUE surface inside the GraphicsLayer, eliminating transparent-alpha blur color blocks.
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .layerBackdrop(localBackdrop),
+                .layerBackdrop(localBackdrop)
+                .background(MiuixTheme.colorScheme.background),
         ) {
-            AnimatedContent(
-                targetState = Pair(selectedTab, gridLayout),
-                transitionSpec = {
-                    (fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
-                        slideInVertically(tween(240, easing = HyperOsMotion.EaseOutQuint)) { it / 20 })
-                        .togetherWith(fadeOut(tween(150)))
-                },
-                label = "bookshelfTabTransition",
-            ) { (_, isGrid) ->
-                if (filteredBooks.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(top = topContentPadding, bottom = bottomContentPadding, start = 24.dp, end = 24.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Card {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
-                            ) {
-                                Text(
-                                    text = "暂无书籍",
-                                    style = MiuixTheme.textStyles.title3,
-                                    color = MiuixTheme.colorScheme.onSurface,
-                                )
-                                Spacer(modifier = Modifier.height(6.dp))
-                                Text(
-                                    text = "点击右上角「+ 导入」选取本地 TXT / EPUB",
-                                    fontSize = 13.sp,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                )
-                            }
-                        }
+            if (gridLayout) {
+                val columns = if (isLandscape16x9) 5 else 3
+                LazyVerticalGrid(
+                    state = gridState,
+                    columns = GridCells.Fixed(columns),
+                    contentPadding = PaddingValues(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = topContentPadding,
+                        bottom = bottomContentPadding,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    // TabRow lives inside the scrollable grid so it NEVER overlaps covers
+                    // and moves cohesively with the books under the morphing top bar.
+                    item(key = "__tabs__", span = { GridItemSpan(maxLineSpan) }) {
+                        TabRow(
+                            tabs = tabs,
+                            selectedTabIndex = selectedTab,
+                            onTabSelected = { selectedTab = it },
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
                     }
-                } else if (isGrid) {
-                    val columns = if (isLandscape16x9) 5 else 3
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(columns),
-                        contentPadding = PaddingValues(
-                            start = 12.dp,
-                            end = 12.dp,
-                            top = topContentPadding,
-                            bottom = bottomContentPadding,
-                        ),
-                        horizontalArrangement = Arrangement.spacedBy(11.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
+
+                    if (filteredBooks.isEmpty()) {
+                        item(key = "__empty__", span = { GridItemSpan(maxLineSpan) }) {
+                            EmptyBookshelfCard()
+                        }
+                    } else {
                         items(filteredBooks, key = { it.id }) { book ->
                             BookGridItem(
                                 book = book,
@@ -172,17 +162,33 @@ fun BookshelfScreen(
                             )
                         }
                     }
-                } else {
-                    LazyColumn(
-                        contentPadding = PaddingValues(
-                            start = 12.dp,
-                            end = 12.dp,
-                            top = topContentPadding,
-                            bottom = bottomContentPadding,
-                        ),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = PaddingValues(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = topContentPadding,
+                        bottom = bottomContentPadding,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    item(key = "__tabs__") {
+                        TabRow(
+                            tabs = tabs,
+                            selectedTabIndex = selectedTab,
+                            onTabSelected = { selectedTab = it },
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
+                    }
+
+                    if (filteredBooks.isEmpty()) {
+                        item(key = "__empty__") {
+                            EmptyBookshelfCard()
+                        }
+                    } else {
                         items(filteredBooks, key = { it.id }) { book ->
                             BookListItem(
                                 book = book,
@@ -194,51 +200,31 @@ fun BookshelfScreen(
             }
         }
 
-        // Miuix Progressive Blur Collapsing Top Bar + Companion Tabs
-        Column(modifier = Modifier.align(Alignment.TopCenter)) {
-            MiuixProgressiveTopBar(
+        // Continuous Morphing HyperOS Top Bar (single title smoothly shrinks & glides left->center)
+        Box(modifier = Modifier.align(Alignment.TopCenter)) {
+            MiuixMorphingTopBar(
                 title = "书架",
                 subtitle = if (statusMessage.isNullOrBlank()) "本地藏书 · SE 3" else statusMessage,
+                collapseFraction = collapseFraction,
                 backdrop = localBackdrop,
-                scrollBehavior = scrollBehavior,
                 blurEnabled = blurEnabled,
                 actions = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.padding(end = 12.dp),
-                    ) {
-                        TopBarActionPill(
-                            label = if (gridLayout) "排序" else "列表",
-                            onClick = { showSortPopup = !showSortPopup },
-                        )
-                        TopBarActionPill(
-                            label = "+ 导入",
-                            highlighted = true,
-                            onClick = {
-                                showSortPopup = false
-                                onImportBook()
-                            },
-                        )
-                    }
-                },
-                bottomContent = {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                    ) {
-                        TabRow(
-                            tabs = tabs,
-                            selectedTabIndex = selectedTab,
-                            onTabSelected = { selectedTab = it },
-                        )
-                    }
+                    TopBarActionPill(
+                        label = if (gridLayout) "排序" else "列表",
+                        onClick = { showSortPopup = !showSortPopup },
+                    )
+                    TopBarActionPill(
+                        label = "+ 导入",
+                        highlighted = true,
+                        onClick = {
+                            showSortPopup = false
+                            onImportBook()
+                        },
+                    )
                 },
             )
         }
 
-        // Dismiss scrim when anchored popup is open
         if (showSortPopup) {
             Box(
                 modifier = Modifier
@@ -250,7 +236,6 @@ fun BookshelfScreen(
             )
         }
 
-        // Miuix Anchored Popup List for sort & layout toggle
         MiuixAnchoredPopupMenu(
             expanded = showSortPopup,
             items = listOf(
@@ -272,8 +257,37 @@ fun BookshelfScreen(
             },
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(top = 68.dp, end = 14.dp),
+                .padding(top = statusBarTopDp + 52.dp, end = 12.dp),
         )
+    }
+}
+
+@Composable
+private fun EmptyBookshelfCard() {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 64.dp),
+    ) {
+        Card {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+            ) {
+                Text(
+                    text = "暂无书籍",
+                    style = MiuixTheme.textStyles.title3,
+                    color = MiuixTheme.colorScheme.onSurface,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "点击右上角「+ 导入」选取本地 TXT / EPUB",
+                    fontSize = 13.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
+        }
     }
 }
 
@@ -326,10 +340,10 @@ private fun BookGridItem(
                 .fillMaxWidth()
                 .aspectRatio(0.69f)
                 .shadow(
-                    elevation = 8.dp,
+                    elevation = 7.dp,
                     shape = coverShape,
-                    ambientColor = baseTint.copy(alpha = 0.35f),
-                    spotColor = Color.Black.copy(alpha = 0.25f),
+                    ambientColor = baseTint.copy(alpha = 0.30f),
+                    spotColor = Color.Black.copy(alpha = 0.22f),
                 )
                 .clip(coverShape)
                 .background(
@@ -390,7 +404,6 @@ private fun BookGridItem(
                 }
             }
 
-            // Progress capsule + subtle bottom progress track
             val pct = (book.progressPercent * 100).toInt()
             Column(
                 modifier = Modifier

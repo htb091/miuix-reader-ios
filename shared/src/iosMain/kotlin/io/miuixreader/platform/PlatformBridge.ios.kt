@@ -37,6 +37,20 @@ actual object PlatformBridge {
     // Strong reference prevents GC while UIDocumentPickerViewController holds a weak delegate
     private var activePickerDelegate: NSObject? = null
     private var openInListener: ((ImportedBookFile) -> Unit)? = null
+    private var statusBarStyleHandler: ((Boolean) -> Unit)? = null
+    private var lastDarkIcons: Boolean = true
+
+    fun setStatusBarStyleHandler(handler: ((Boolean) -> Unit)?) {
+        statusBarStyleHandler = handler
+        handler?.invoke(lastDarkIcons)
+    }
+
+    actual fun updateStatusBarStyle(darkIcons: Boolean) {
+        lastDarkIcons = darkIcons
+        dispatch_async(dispatch_get_main_queue()) {
+            statusBarStyleHandler?.invoke(darkIcons)
+        }
+    }
 
     actual fun setOpenInListener(listener: ((ImportedBookFile) -> Unit)?) {
         openInListener = listener

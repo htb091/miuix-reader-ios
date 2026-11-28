@@ -22,44 +22,50 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import top.yukonga.miuix.kmp.basic.ScrollBehavior
+import androidx.compose.ui.util.lerp
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TopAppBar
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
-import top.yukonga.miuix.kmp.blur.ProgressiveBlur
-import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
 import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -67,21 +73,16 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
  * Nonlinear HyperOS / Folme-inspired motion tokens for fluid iOS 16 60fps transitions.
  */
 object HyperOsMotion {
-    /** Decelerating nonlinear curve: quick impulse, silky long settle. */
     val EaseOutQuint = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
-
-    /** Physical book-page settle deceleration curve. */
     val PageSettleEasing = CubicBezierEasing(0.18f, 0.92f, 0.24f, 1.0f)
 
-    /** Soft HyperOS spring for sheets, tabs, and floating capsules. */
     fun <T> softSpring() = spring<T>(
-        dampingRatio = 0.80f,
-        stiffness = 380f,
+        dampingRatio = 0.82f,
+        stiffness = 390f,
     )
 
-    /** Snappy tactile spring for press bounce and pill indicators. */
     fun <T> snappySpring() = spring<T>(
-        dampingRatio = 0.78f,
+        dampingRatio = 0.80f,
         stiffness = 540f,
     )
 }
@@ -113,9 +114,11 @@ fun Modifier.hyperOsPressScale(
 }
 
 /**
- * Miuix 柔光材质 (Soft-Glow Frosted Glass):
- * Combines real Miuix 0.9.4 `textureBlur` backdrop sampling + gentle ambient shadow
- * + a subtle top-lit 0.75dp specular highlight rim inspired by HyperOS & legado-with-MD3.
+ * Artifact-free, 60fps Miuix Soft-Glow Glass Surface:
+ * - When `backdrop != null && blurEnabled`, applies single-pass `textureBlur` (radius <= 16dp)
+ *   over an OPAQUE-backed `LayerBackdrop` so zero alpha-bleed color blocks ever appear over CJK text.
+ * - When `backdrop == null` (e.g., Reader HUD so page turning stays 60fps with zero offscreen copy),
+ *   uses a rich HyperOS multi-layer translucent soft-glow surface with specular rim & ambient shadow.
  */
 @Composable
 fun Modifier.miuixSoftGlowSurface(
@@ -123,31 +126,31 @@ fun Modifier.miuixSoftGlowSurface(
     shape: Shape = RoundedCornerShape(20.dp),
     isDark: Boolean = MiuixTheme.colorScheme.background.red < 0.3f,
     tintColor: Color = MiuixTheme.colorScheme.surface,
-    blurRadius: Float = 24f,
+    blurRadius: Float = 16f,
     blurEnabled: Boolean = true,
     elevation: Dp = 10.dp,
 ): Modifier {
-    val tintAlpha = if (backdrop != null && blurEnabled) {
-        if (isDark) 0.66f else 0.72f
+    val useRealBlur = backdrop != null && blurEnabled
+    val tintAlpha = if (useRealBlur) {
+        if (isDark) 0.72f else 0.78f
     } else {
-        if (isDark) 0.94f else 0.96f
+        if (isDark) 0.90f else 0.93f
     }
     val blurColors = BlurDefaults.blurColors(
         blendColors = listOf(BlendColorEntry(tintColor.copy(alpha = tintAlpha))),
-        brightness = if (isDark) 0.03f else 0.02f,
-        saturation = 1.18f,
+        saturation = 1.12f,
     )
     val specularBrush = Brush.verticalGradient(
         colors = if (isDark) {
             listOf(Color.White.copy(alpha = 0.22f), Color.White.copy(alpha = 0.05f))
         } else {
-            listOf(Color.White.copy(alpha = 0.85f), Color.Black.copy(alpha = 0.06f))
+            listOf(Color.White.copy(alpha = 0.90f), Color.Black.copy(alpha = 0.06f))
         },
     )
     val shadowColor = if (isDark) {
-        Color.Black.copy(alpha = 0.45f)
+        Color.Black.copy(alpha = 0.42f)
     } else {
-        Color.Black.copy(alpha = 0.14f)
+        Color.Black.copy(alpha = 0.12f)
     }
 
     return this
@@ -159,90 +162,199 @@ fun Modifier.miuixSoftGlowSurface(
         )
         .clip(shape)
         .then(
-            if (backdrop != null && blurEnabled) {
+            if (useRealBlur) {
                 Modifier.textureBlur(
-                    backdrop = backdrop,
+                    backdrop = backdrop!!,
                     shape = shape,
                     blurRadius = blurRadius,
                     colors = blurColors,
                 )
             } else {
-                Modifier.background(tintColor.copy(alpha = tintAlpha))
+                Modifier.background(
+                    Brush.verticalGradient(
+                        listOf(
+                            tintColor.copy(alpha = (tintAlpha + 0.04f).coerceAtMost(0.98f)),
+                            tintColor.copy(alpha = tintAlpha),
+                        ),
+                    ),
+                )
             },
         )
         .border(width = 0.75.dp, brush = specularBrush, shape = shape)
 }
 
 /**
- * Miuix 顶栏模糊渐变 (Progressive Blur Gradient Top Bar):
- * Directly mirrors `HapeLee/legado-with-MD3` `MiuixBarEffects.kt` using Miuix 0.9.4
- * `progressiveTextureBlur(gradient = ProgressiveBlur.Top.copy(curve = 2.2f))` + collapsible `TopAppBar`.
+ * Continuous Morphing HyperOS Top Bar (`collapseFraction` in `0f..1f`):
+ * - Single unbroken title text smoothly shrinks AND glides from left-aligned large title (28sp)
+ *   to center-aligned compact title (~18sp) using GPU-only `graphicsLayer` transforms (zero relayout!).
+ * - Background renders an artifact-free gradient-masked frosted blur over an opaque `LayerBackdrop`.
  */
 @Composable
-fun MiuixProgressiveTopBar(
+fun MiuixMorphingTopBar(
     title: String,
     subtitle: String = "",
+    collapseFraction: Float,
     backdrop: LayerBackdrop?,
-    scrollBehavior: ScrollBehavior? = null,
     blurEnabled: Boolean = true,
     actions: @Composable RowScope.() -> Unit = {},
-    bottomContent: @Composable () -> Unit = {},
 ) {
+    val fraction = collapseFraction.coerceIn(0f, 1f)
     val surface = MiuixTheme.colorScheme.surface
+    val density = LocalDensity.current
+
+    val compactBarHeight = 48.dp
+    val expandedExtraHeight = if (subtitle.isNotBlank()) 52.dp else 40.dp
+    val currentBodyHeight = lerp(
+        start = compactBarHeight.value + expandedExtraHeight.value,
+        stop = compactBarHeight.value,
+        fraction = fraction,
+    ).dp
+
     val blurColors = BlurDefaults.blurColors(
-        blendColors = listOf(BlendColorEntry(surface.copy(alpha = 0.58f))),
-        saturation = 1.12f,
+        blendColors = listOf(BlendColorEntry(surface.copy(alpha = 0.72f))),
+        saturation = 1.10f,
     )
 
-    Box(modifier = Modifier.fillMaxWidth()) {
-        if (backdrop != null && blurEnabled) {
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .graphicsLayer {
-                        val scrollAlpha = scrollBehavior?.state?.let { state ->
-                            (-state.contentOffset / 36.dp.toPx()).coerceIn(0.18f, 1f)
-                        } ?: 0.92f
-                        alpha = scrollAlpha
-                    }
-                    .progressiveTextureBlur(
-                        backdrop = backdrop,
-                        shape = RectangleShape,
-                        blurRadius = 24f,
-                        gradient = ProgressiveBlur.Top.copy(curve = 2.2f),
-                        colors = blurColors,
-                    ),
-            )
-        } else {
-            Box(
-                modifier = Modifier
-                    .matchParentSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                surface.copy(alpha = 0.96f),
-                                surface.copy(alpha = 0.84f),
-                                Color.Transparent,
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .pointerInput(Unit) { detectTapGestures {} },
+    ) {
+        // Artifact-free top bar progressive frosted gradient backdrop (fades out smoothly at bottom edge)
+        val backdropAlpha = lerp(0.86f, 1f, fraction)
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .graphicsLayer {
+                    compositingStrategy = CompositingStrategy.Offscreen
+                    alpha = backdropAlpha
+                }
+                .drawWithContent {
+                    drawContent()
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Black,
+                                0.78f to Color.Black,
+                                1.0f to Color.Transparent,
                             ),
                         ),
-                    ),
-            )
+                        blendMode = BlendMode.DstIn,
+                    )
+                },
+        ) {
+            if (backdrop != null && blurEnabled) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .textureBlur(
+                            backdrop = backdrop,
+                            shape = RectangleShape,
+                            blurRadius = 15f,
+                            colors = blurColors,
+                        ),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    surface.copy(alpha = 0.96f),
+                                    surface.copy(alpha = 0.90f),
+                                ),
+                            ),
+                        ),
+                )
+            }
         }
 
-        TopAppBar(
-            title = title,
-            subtitle = subtitle,
-            color = Color.Transparent,
-            scrollBehavior = scrollBehavior,
-            actions = actions,
-            bottomContent = bottomContent,
-        )
+        // Foreground layout padded cleanly below iOS status bar
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.statusBars)
+                .height(currentBodyHeight),
+        ) {
+            val barWidthPx = with(density) { maxWidth.toPx() }
+            val compactHeightPx = with(density) { compactBarHeight.toPx() }
+            val startX = with(density) { 16.dp.toPx() }
+            val startY = with(density) { 44.dp.toPx() }
+
+            var titleWidthPx by remember { mutableIntStateOf(0) }
+            var titleHeightPx by remember { mutableIntStateOf(0) }
+
+            val targetScale = 0.64f
+            val scale = lerp(1.0f, targetScale, fraction)
+            val scaledW = titleWidthPx * scale
+            val scaledH = titleHeightPx * scale
+            val centeredX = ((barWidthPx - scaledW) / 2f).coerceAtLeast(startX)
+            val centeredY = ((compactHeightPx - scaledH) / 2f).coerceAtLeast(0f)
+
+            val tx = lerp(startX, centeredX, fraction)
+            val ty = lerp(startY, centeredY, fraction)
+
+            // Single continuously morphing title (left large -> center small, GPU-only transform)
+            Text(
+                text = title,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
+                color = MiuixTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .onSizeChanged {
+                        if (titleWidthPx == 0 || it.width != titleWidthPx) {
+                            titleWidthPx = it.width
+                            titleHeightPx = it.height
+                        }
+                    }
+                    .graphicsLayer {
+                        transformOrigin = TransformOrigin(0f, 0f)
+                        translationX = tx
+                        translationY = ty
+                        scaleX = scale
+                        scaleY = scale
+                    },
+            )
+
+            // Subtitle smoothly glides & fades out during the first half of collapse
+            if (subtitle.isNotBlank()) {
+                val subAlpha = (1f - fraction * 2.2f).coerceIn(0f, 1f)
+                if (subAlpha > 0.01f) {
+                    val subY = with(density) { 80.dp.toPx() } - with(density) { (fraction * 14f).dp.toPx() }
+                    Text(
+                        text = subtitle,
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.graphicsLayer {
+                            translationX = startX
+                            translationY = subY
+                            alpha = subAlpha
+                        },
+                    )
+                }
+            }
+
+            // Right-aligned actions pinned to compact 48dp top bar
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .height(compactBarHeight)
+                    .padding(end = 12.dp),
+                content = actions,
+            )
+        }
     }
 }
 
 /**
  * Floating HyperOS Soft-Glow Capsule Navigation Bar for SE 3 9:16 portrait.
- * Features a spring-driven sliding highlight pill over live blurred content.
  */
 @Composable
 fun MiuixFloatingCapsuleBottomBar(
@@ -268,9 +380,9 @@ fun MiuixFloatingCapsuleBottomBar(
                 .miuixSoftGlowSurface(
                     backdrop = backdrop,
                     shape = pillShape,
-                    blurRadius = 26f,
+                    blurRadius = 16f,
                     blurEnabled = blurEnabled,
-                    elevation = 14.dp,
+                    elevation = 12.dp,
                 )
                 .padding(4.dp),
         ) {
@@ -281,7 +393,6 @@ fun MiuixFloatingCapsuleBottomBar(
                 label = "capsuleIndicatorOffset",
             )
 
-            // Sliding HyperOS highlight capsule
             Box(
                 modifier = Modifier
                     .offset(x = indicatorOffset)
@@ -382,7 +493,7 @@ fun MiuixAnchoredPopupMenu(
                 .miuixSoftGlowSurface(
                     backdrop = backdrop,
                     shape = RoundedCornerShape(18.dp),
-                    blurRadius = 26f,
+                    blurRadius = 18f,
                     blurEnabled = blurEnabled,
                     elevation = 16.dp,
                 )
