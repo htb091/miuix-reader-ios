@@ -29,6 +29,7 @@ import io.miuixreader.engine.reader.ReaderTapZoneMode
 import io.miuixreader.engine.reader.ReaderTransitionMode
 import io.miuixreader.engine.txt.LegadoTxtTocEngine
 import io.miuixreader.model.LocalBook
+import io.miuixreader.ui.miuix.MiuixGlassDropdownPreference
 import io.miuixreader.ui.miuix.MiuixMorphingTopBar
 import io.miuixreader.ui.theme.ReaderSettings
 import io.miuixreader.ui.theme.ReadingPalette
@@ -38,7 +39,6 @@ import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
 import top.yukonga.miuix.kmp.preference.SliderPreference
 import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -65,7 +65,6 @@ fun StatsScreen(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Opaque background INSIDE layerBackdrop eliminates blur color-block artifacts over text
         Column(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
@@ -77,7 +76,7 @@ fun StatsScreen(
                     start = 12.dp,
                     end = 12.dp,
                     top = statusBarTopDp + 94.dp,
-                    bottom = if (isLandscape16x9) 24.dp else 96.dp,
+                    bottom = if (isLandscape16x9) 24.dp else 110.dp,
                 ),
         ) {
             Row(
@@ -125,6 +124,7 @@ fun StatsScreen(
             MiuixMorphingTopBar(
                 title = "阅读统计",
                 collapseFraction = collapseFraction,
+                isScrolling = scrollState.isScrollInProgress,
                 backdrop = backdrop,
                 blurEnabled = blurEnabled,
             )
@@ -182,7 +182,6 @@ fun SettingsScreen(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // Opaque background INSIDE layerBackdrop eliminates blur color-block artifacts over text
         Column(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier
@@ -194,7 +193,7 @@ fun SettingsScreen(
                     start = 12.dp,
                     end = 12.dp,
                     top = statusBarTopDp + 94.dp,
-                    bottom = if (isLandscape16x9) 24.dp else 96.dp,
+                    bottom = if (isLandscape16x9) 24.dp else 110.dp,
                 ),
         ) {
             SectionLabel("Miuix 柔光材质与外观")
@@ -202,7 +201,7 @@ fun SettingsScreen(
                 Column {
                     SwitchPreference(
                         title = "Miuix 柔光毛玻璃与顶栏模糊渐变",
-                        summary = "使用单通道优化 Metal 模糊与渐进遮罩，兼顾 60fps",
+                        summary = "启用真实 Metal 渐进高斯模糊与 3D 玻璃高光边缘",
                         checked = settings.enableSoftGlowBlur,
                         onCheckedChange = {
                             onUpdateSettings(settings.copy(enableSoftGlowBlur = it))
@@ -240,33 +239,39 @@ fun SettingsScreen(
             SectionLabel("翻页动效与阅读默认预设")
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column {
-                    OverlayDropdownPreference(
+                    MiuixGlassDropdownPreference(
                         title = "默认翻页动画",
                         summary = settings.transitionMode.description,
                         items = ReaderTransitionMode.entries.map { it.displayName },
                         selectedIndex = ReaderTransitionMode.entries.indexOf(settings.transitionMode),
+                        backdrop = backdrop,
+                        blurEnabled = settings.enableSoftGlowBlur,
                         onSelectedIndexChange = { idx ->
                             onUpdateSettings(
                                 settings.copy(transitionMode = ReaderTransitionMode.fromIndex(idx)),
                             )
                         },
                     )
-                    OverlayDropdownPreference(
+                    MiuixGlassDropdownPreference(
                         title = "点击翻页热区",
                         summary = settings.tapZoneMode.description,
                         items = ReaderTapZoneMode.entries.map { it.displayName },
                         selectedIndex = ReaderTapZoneMode.entries.indexOf(settings.tapZoneMode),
+                        backdrop = backdrop,
+                        blurEnabled = settings.enableSoftGlowBlur,
                         onSelectedIndexChange = { idx ->
                             onUpdateSettings(
                                 settings.copy(tapZoneMode = ReaderTapZoneMode.fromIndex(idx)),
                             )
                         },
                     )
-                    OverlayDropdownPreference(
+                    MiuixGlassDropdownPreference(
                         title = "默认阅读纸张主题",
                         summary = settings.palette.displayName,
                         items = ReadingPalette.entries.map { it.displayName },
                         selectedIndex = ReadingPalette.entries.indexOf(settings.palette),
+                        backdrop = backdrop,
+                        blurEnabled = settings.enableSoftGlowBlur,
                         onSelectedIndexChange = { idx ->
                             onUpdateSettings(
                                 settings.copy(palette = ReadingPalette.fromIndex(idx)),
@@ -282,6 +287,7 @@ fun SettingsScreen(
                         summary = "参考 HapeLee/legado-with-MD3 默认 22%",
                         valueText = "${(settings.parallaxFraction * 100).roundToInt()}%",
                         valueRange = 0.10f..0.45f,
+                        sliderHeight = 18.dp,
                     )
                 }
             }
@@ -325,14 +331,14 @@ fun SettingsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Miuix Reader · iOS 16 (v0.4.0 完整体验版)",
+                        text = "Miuix Reader · iOS 16 (v0.5.0 澎湃质感版)",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MiuixTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "全屏状态栏沉浸翻页、零重组 60fps 视差引擎、连贯形变顶栏与无色块柔光材质，专为 iPhone SE 3 16:9 优化。",
+                        text = "HyperOS 书籍开关非线性遮罩动效、无压暗玻璃弹窗边缘阴影、全维度精细排版与阅读真毛玻璃 HUD，专为 iPhone SE 3 深度调校。",
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )
@@ -344,6 +350,7 @@ fun SettingsScreen(
             MiuixMorphingTopBar(
                 title = "设置",
                 collapseFraction = collapseFraction,
+                isScrolling = scrollState.isScrollInProgress,
                 backdrop = backdrop,
                 blurEnabled = settings.enableSoftGlowBlur,
             )

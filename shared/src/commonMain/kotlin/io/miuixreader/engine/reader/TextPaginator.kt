@@ -11,9 +11,11 @@ data class PaginatedPage(
     val pageIndexInChapter: Int,
     val totalPagesInChapter: Int,
     val isFirstPageOfChapter: Boolean,
-    val text: String,
+    val paragraphs: List<String>,
     val startCharOffset: Int,
-)
+) {
+    val text: String get() = paragraphs.joinToString("\n")
+}
 
 data class PaginationSpec(
     val widthPx: Int,
@@ -21,46 +23,43 @@ data class PaginationSpec(
     val fontSizeSp: Float,
     val lineHeightMultiplier: Float,
     val letterSpacingSp: Float,
-    val paragraphSpacingLines: Int,
-    val firstLineIndent: Boolean,
-    val boldText: Boolean,
+    val paragraphSpacingPx: Float,
+    val firstLineIndentSpaces: Int,
+    val fontWeightIndex: Int,
 )
 
 /**
  * Deterministic Compose TextMeasurer paginator for local TXT chapters.
- * Slices a chapter into exact screen-fitting pages so Parallax / Cover / Slide / Fade
- * page-turn transitions render authentic discrete book sheets with zero layout jump.
+ * Supports exact continuous paragraph spacing (dp), individual margins, and 0..4 full-width
+ * first-line indentation with zero clipping across Parallax / Cover / Slide / Fade page turns.
  */
 object TextPaginator {
 
-    fun formatChapterBody(
+    fun formatChapterParagraphs(
         rawChapterText: String,
         chapterTitle: String,
-        firstLineIndent: Boolean,
-        extraParagraphGap: Boolean,
-    ): String {
+        firstLineIndentSpaces: Int,
+    ): List<String> {
+        val indent = if (firstLineIndentSpaces > 0) "\u3000".repeat(firstLineIndentSpaces.coerceIn(0, 4)) else ""
         val lines = rawChapterText.replace("\r\n", "\n").split('\n')
-        val sb = StringBuilder()
+        val result = ArrayList<String>(lines.size.coerceAtLeast(4))
         var skippedHeading = false
         val normalizedTitle = chapterTitle.trim()
 
         for (rawLine in lines) {
-            val trimmed = rawLine.trim()
+            val trimmed = rawLine.trim().trimStart('\u3000')
             if (trimmed.isEmpty()) continue
             if (!skippedHeading && normalizedTitle.isNotEmpty() && trimmed == normalizedTitle) {
                 skippedHeading = true
                 continue
             }
-            if (sb.isNotEmpty()) {
-                sb.append('\n')
-                if (extraParagraphGap) sb.append('\n')
-            }
-            if (firstLineIndent && !trimmed.startsWith("\u3000\u3000")) {
-                sb.append("\u3000\u3000")
-            }
-            sb.append(trimmed)
+            result.add(indent + trimmed)
         }
-        return sb.toString().ifBlank { rawChapterText.trim() }
+        if (result.isEmpty()) {
+            val fallback = rawChapterText.trim()
+            if (fallback.isNotEmpty()) result.add(indent + fallback)
+        }
+        return result
     }
 
     fun paginateChapter(
@@ -72,28 +71,13 @@ object TextPaginator {
         spec: PaginationSpec,
         firstPageHeaderReservePx: Int,
     ): List<PaginatedPage> {
-        if (spec.widthPx <= 40 || spec.heightPx <= 60) {
-            return listOf(
-                PaginatedPage(
-                    chapterIndex = chapterIndex,
-                    chapterTitle = chapterTitle,
-                    pageIndexInChapter = 0,
-                    totalPagesInChapter = 1,
-                    isFirstPageOfChapter = true,
-                    text = rawChapterText.trim(),
-                    startCharOffset = 0,
-                ),
-            )
-        }
-
-        val formatted = formatChapterBody(
+        val paragraphs = formatChapterParagraphs(
             rawChapterText = rawChapterText,
             chapterTitle = chapterTitle,
-            firstLineIndent = spec.firstLineIndent,
-            extraParagraphGap = spec.paragraphSpacingLines > 0,
+            firstLineIndentSpaces = spec.firstLineIndentSpaces,
         )
 
-        if (formatted.isEmpty()) {
+        if (spec.widthPx <= 40 || spec.heightPx <= 60 || paragraphs.isEmpty()) {
             return listOf(
                 PaginatedPage(
                     chapterIndex = chapterIndex,
@@ -101,67 +85,105 @@ object TextPaginator {
                     pageIndexInChapter = 0,
                     totalPagesInChapter = 1,
                     isFirstPageOfChapter = true,
-                    text = "",
+                    paragraphs = if (paragraphs.isEmpty()) listOf("") else paragraphs,
                     startCharOffset = 0,
                 ),
             )
         }
 
-        // Measure in manageable chunks (<= 12,000 chars) to keep TextMeasurer snappy on long chapters
-        val slices = mutableListOf<Pair<Int, String>>()
-        var cursor = 0
-        val totalLen = formatted.length
+        val paraGapPx = spec.paragraphSpacingPx.coerceAtLeast(0f)
+        val pages = ArrayList<Pair<Int, List<String>>>()
+        var currentList = ArrayList<String>()
+        var currentPageStartOffset = 0
+        var usedHeight = 0f
+        var runningCharOffset = 0
 
-        while (cursor < totalLen) {
-            val isFirst = slices.isEmpty()
-            val availableHeight = if (isFirst) {
-                (spec.heightPx - firstPageHeaderReservePx).coerceAtLeast(spec.heightPx / 2)
+        fun availableHeightForCurrentPage(): Float {
+            return if (pages.isEmpty()) {
+                (spec.heightPx - firstPageHeaderReservePx).coerceAtLeast(spec.heightPx / 2).toFloat()
             } else {
-                spec.heightPx
+                spec.heightPx.toFloat()
             }
+        }
 
-            // Upper-bound slice size per page to avoid measuring 50KB when a page holds ~600 chars
-            val windowEnd = (cursor + 2400).coerceAtMost(totalLen)
-            val candidate = formatted.substring(cursor, windowEnd)
+        fun flushPage(nextStartOffset: Int) {
+            if (currentList.isNotEmpty()) {
+                pages.add(currentPageStartOffset to currentList)
+                currentList = ArrayList()
+                currentPageStartOffset = nextStartOffset
+                usedHeight = 0f
+            }
+        }
 
+        val measureConstraints = Constraints(maxWidth = spec.widthPx)
+
+        for (para in paragraphs) {
             val layout = textMeasurer.measure(
-                text = AnnotatedString(candidate),
+                text = AnnotatedString(para),
                 style = bodyStyle,
-                constraints = Constraints(maxWidth = spec.widthPx),
+                constraints = measureConstraints,
             )
+            val totalLines = layout.lineCount
+            var lineIdx = 0
 
-            var lastFittingLine = 0
-            for (line in 0 until layout.lineCount) {
-                if (layout.getLineBottom(line) <= availableHeight.toFloat()) {
-                    lastFittingLine = line
-                } else {
-                    break
+            while (lineIdx < totalLines) {
+                val gapBefore = if (currentList.isNotEmpty()) paraGapPx else 0f
+                val avail = availableHeightForCurrentPage()
+
+                // Check if even one line fits on the current page
+                val firstLineTop = layout.getLineTop(lineIdx)
+                val firstLineHeight = layout.getLineBottom(lineIdx) - firstLineTop
+                if (currentList.isNotEmpty() && usedHeight + gapBefore + firstLineHeight > avail) {
+                    val lineStartInPara = layout.getLineStart(lineIdx)
+                    flushPage(runningCharOffset + lineStartInPara)
+                    continue
+                }
+
+                // Consume as many contiguous lines of this paragraph as fit on this page
+                var lastFit = lineIdx
+                val baseY = usedHeight + gapBefore
+                while (lastFit + 1 < totalLines) {
+                    val nextSliceHeight = layout.getLineBottom(lastFit + 1) - firstLineTop
+                    if (baseY + nextSliceHeight <= avail) {
+                        lastFit++
+                    } else {
+                        break
+                    }
+                }
+
+                val startChar = layout.getLineStart(lineIdx).coerceIn(0, para.length)
+                val endChar = layout.getLineEnd(lastFit, visibleEnd = false).coerceIn(startChar, para.length)
+                val slice = para.substring(startChar, endChar).trimEnd('\n')
+                val sliceHeight = layout.getLineBottom(lastFit) - firstLineTop
+
+                if (slice.isNotEmpty()) {
+                    currentList.add(slice)
+                    usedHeight = baseY + sliceHeight
+                }
+                lineIdx = lastFit + 1
+
+                if (lineIdx < totalLines) {
+                    val nextLineStart = layout.getLineStart(lineIdx)
+                    flushPage(runningCharOffset + nextLineStart)
                 }
             }
 
-            val endInCandidate = layout.getLineEnd(lastFittingLine, visibleEnd = false)
-                .coerceAtLeast(1)
-                .coerceAtMost(candidate.length)
-
-            val pageText = candidate.substring(0, endInCandidate).trimEnd('\n')
-            slices += cursor to pageText
-            cursor += endInCandidate
-
-            // Skip leading blank newlines at the top of the next page
-            while (cursor < totalLen && formatted[cursor] == '\n') {
-                cursor++
-            }
+            runningCharOffset += para.length + 1
         }
 
-        val totalPages = slices.size.coerceAtLeast(1)
-        return slices.mapIndexed { pageIdx, (offset, pageText) ->
+        if (currentList.isNotEmpty()) {
+            pages.add(currentPageStartOffset to currentList)
+        }
+
+        val totalPages = pages.size.coerceAtLeast(1)
+        return pages.mapIndexed { idx, (offset, paraList) ->
             PaginatedPage(
                 chapterIndex = chapterIndex,
                 chapterTitle = chapterTitle,
-                pageIndexInChapter = pageIdx,
+                pageIndexInChapter = idx,
                 totalPagesInChapter = totalPages,
-                isFirstPageOfChapter = pageIdx == 0,
-                text = pageText,
+                isFirstPageOfChapter = idx == 0,
+                paragraphs = paraList,
                 startCharOffset = offset,
             )
         }

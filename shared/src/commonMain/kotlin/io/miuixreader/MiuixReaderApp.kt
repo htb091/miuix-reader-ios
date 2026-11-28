@@ -1,11 +1,11 @@
 package io.miuixreader
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -40,16 +40,31 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.lerp
 import io.miuixreader.model.LegadoBookProgress
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.ImportedBookFile
 import io.miuixreader.platform.PlatformBridge
 import io.miuixreader.ui.icons.MiuixReaderIcons
 import io.miuixreader.ui.miuix.CapsuleNavItem
+import io.miuixreader.ui.miuix.GlassHighlightSize
 import io.miuixreader.ui.miuix.HyperOsMotion
 import io.miuixreader.ui.miuix.MiuixFloatingCapsuleBottomBar
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
@@ -162,9 +177,31 @@ fun MiuixReaderApp() {
                 .map { hydrateBook(it) },
         )
     }
-    var activeBookId by remember { mutableStateOf<String?>(null) }
+
+    // HyperOS nonlinear book open/close animation state
+    var targetOpenBookId by remember { mutableStateOf<String?>(null) }
+    var presentedBookId by remember { mutableStateOf<String?>(null) }
+    var launchCoverRect by remember { mutableStateOf<Rect?>(null) }
+    val bookOpenAnim = remember { Animatable(0f) }
+
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(targetOpenBookId) {
+        if (targetOpenBookId != null) {
+            presentedBookId = targetOpenBookId
+            bookOpenAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.85f, stiffness = 285f),
+            )
+        } else if (presentedBookId != null) {
+            bookOpenAnim.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.88f, stiffness = 390f),
+            )
+            presentedBookId = null
+        }
+    }
 
     fun updateSettings(next: ReaderSettings) {
         settings = next
@@ -202,7 +239,6 @@ fun MiuixReaderApp() {
             .mapIndexed { idx, file ->
                 val cleanTitle = file.fileName.substringBeforeLast('.')
                 val id = "local-${file.fileName}"
-                // Re-importing a previously deleted file restores it cleanly
                 if (id in deletedIds) {
                     deletedIds = deletedIds - id
                     saveDeletedIds(deletedIds)
@@ -239,8 +275,8 @@ fun MiuixReaderApp() {
 
     MiuixReaderTheme(settings = settings) {
         val isAppDark = MiuixTheme.colorScheme.background.red < 0.3f
-        LaunchedEffect(activeBookId, isAppDark) {
-            if (activeBookId == null) {
+        LaunchedEffect(targetOpenBookId, isAppDark) {
+            if (targetOpenBookId == null) {
                 PlatformBridge.updateStatusBarStyle(darkIcons = !isAppDark)
             }
         }
@@ -252,58 +288,263 @@ fun MiuixReaderApp() {
                     .background(MiuixTheme.colorScheme.background),
             ) {
                 val isLandscape16x9 = maxWidth > maxHeight
-                val activeBook = books.firstOrNull { it.id == activeBookId }
+                val density = LocalDensity.current
+                val rootWidthPx = with(density) { maxWidth.toPx() }
+                val rootHeightPx = with(density) { maxHeight.toPx() }
+                val presentedBook = books.firstOrNull { it.id == presentedBookId }
 
-                AnimatedContent(
-                    targetState = activeBook,
-                    contentKey = { it?.id ?: "__HOME__" },
-                    transitionSpec = {
-                        if (targetState != null) {
-                            (fadeIn(tween(260, easing = HyperOsMotion.EaseOutQuint)) +
-                                scaleIn(
-                                    initialScale = 0.94f,
-                                    animationSpec = tween(300, easing = HyperOsMotion.EaseOutQuint),
-                                ))
-                                .togetherWith(
-                                    fadeOut(tween(200)) +
-                                        scaleOut(targetScale = 0.97f, animationSpec = tween(220)),
+                val navItems = remember {
+                    listOf(
+                        CapsuleNavItem("书架", MiuixReaderIcons.Bookshelf),
+                        CapsuleNavItem("统计", MiuixReaderIcons.Stats),
+                        CapsuleNavItem("设置", MiuixReaderIcons.Settings),
+                    )
+                }
+                val sharedBackdrop = rememberLayerBackdrop()
+
+                // Layer 1: Home (Bookshelf / Stats / Settings) with HyperOS launcher recede + blur during book launch/close
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            val p = bookOpenAnim.value.coerceIn(0f, 1f)
+                            if (p > 0.001f && p < 0.998f) {
+                                val bgScale = lerp(1.0f, 0.91f, p)
+                                scaleX = bgScale
+                                scaleY = bgScale
+                                if (settings.enableSoftGlowBlur) {
+                                    val blurPx = (p * 12f * this.density).coerceAtLeast(0f)
+                                    renderEffect = if (blurPx > 0.5f) {
+                                        BlurEffect(blurPx, blurPx, TileMode.Clamp)
+                                    } else {
+                                        null
+                                    }
+                                }
+                            } else if (p >= 0.998f) {
+                                // Completely covered by opaque reader — disable blur effect for pure 60fps reading
+                                renderEffect = null
+                                alpha = 0f
+                            } else {
+                                renderEffect = null
+                                alpha = 1f
+                            }
+                        },
+                ) {
+                    val tabContent: @Composable (Modifier) -> Unit = { contentMod ->
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = {
+                                val dir = if (targetState > initialState) 1 else -1
+                                (fadeIn(tween(240, easing = HyperOsMotion.EaseOutQuint)) +
+                                    slideInHorizontally(tween(280, easing = HyperOsMotion.EaseOutQuint)) { dir * it / 8 })
+                                    .togetherWith(
+                                        fadeOut(tween(150)) +
+                                            slideOutHorizontally(tween(200)) { -dir * it / 12 },
+                                    )
+                            },
+                            label = "mainTabTransition",
+                            modifier = contentMod,
+                        ) { tab ->
+                            when (tab) {
+                                0 -> BookshelfScreen(
+                                    books = books,
+                                    isLandscape16x9 = isLandscape16x9,
+                                    gridLayout = settings.gridLayout,
+                                    sortMode = settings.bookshelfSortMode,
+                                    blurEnabled = settings.enableSoftGlowBlur,
+                                    statusMessage = statusMessage,
+                                    sharedBackdrop = sharedBackdrop,
+                                    onToggleLayout = {
+                                        updateSettings(settings.copy(gridLayout = !settings.gridLayout))
+                                    },
+                                    onChangeSortMode = { mode ->
+                                        updateSettings(settings.copy(bookshelfSortMode = mode))
+                                    },
+                                    onImportBook = {
+                                        PlatformBridge.pickLocalBook { imported ->
+                                            if (imported != null) {
+                                                mergeImportedFiles(listOf(imported))
+                                                statusMessage = "已导入：${imported.fileName}"
+                                            }
+                                        }
+                                    },
+                                    onOpenBook = { book, coverRect ->
+                                        statusMessage = null
+                                        launchCoverRect = coverRect
+                                        targetOpenBookId = book.id
+                                    },
+                                    onTogglePin = { book ->
+                                        updateBookFlags(book.id) { it.copy(isPinned = !it.isPinned) }
+                                        statusMessage = if (book.isPinned) "已取消置顶：${book.name}" else "已置顶：${book.name}"
+                                    },
+                                    onToggleFavorite = { book ->
+                                        updateBookFlags(book.id) { it.copy(isFavorite = !it.isFavorite) }
+                                        statusMessage = if (book.isFavorite) "已取消收藏：${book.name}" else "已加入收藏：${book.name}"
+                                    },
+                                    onSyncBookWebDav = { book ->
+                                        val remoteFile = book.toLegadoProgress().remoteFileName()
+                                        statusMessage = "WebDAV 同步接口已就绪 ($remoteFile)，将在 M4 实装"
+                                    },
+                                    onDeleteBook = { book ->
+                                        deleteBook(book)
+                                    },
                                 )
-                        } else {
-                            (fadeIn(tween(260, easing = HyperOsMotion.EaseOutQuint)) +
-                                scaleIn(
-                                    initialScale = 0.97f,
-                                    animationSpec = tween(280, easing = HyperOsMotion.EaseOutQuint),
-                                ))
-                                .togetherWith(
-                                    fadeOut(tween(200)) +
-                                        slideOutHorizontally(tween(240, easing = HyperOsMotion.EaseOutQuint)) { it / 6 },
+
+                                1 -> StatsScreen(
+                                    books = books,
+                                    blurEnabled = settings.enableSoftGlowBlur,
+                                    isLandscape16x9 = isLandscape16x9,
+                                    sharedBackdrop = sharedBackdrop,
                                 )
+
+                                else -> SettingsScreen(
+                                    settings = settings,
+                                    isLandscape16x9 = isLandscape16x9,
+                                    sharedBackdrop = sharedBackdrop,
+                                    onUpdateSettings = { updateSettings(it) },
+                                    onRescanSandbox = {
+                                        val scanned = PlatformBridge.scanSandboxBooks()
+                                        mergeImportedFiles(scanned)
+                                        statusMessage = "扫描完成，共发现 ${scanned.size} 个本地文件"
+                                        selectedTab = 0
+                                    },
+                                )
+                            }
                         }
-                    },
-                    label = "rootReaderNavigation",
-                ) { currentOpenBook ->
-                    if (currentOpenBook != null) {
+                    }
+
+                    if (isLandscape16x9) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .windowInsetsPadding(WindowInsets.safeDrawing),
+                        ) {
+                            HyperOsGlassSideRail(
+                                items = navItems,
+                                selectedIndex = selectedTab,
+                                backdrop = sharedBackdrop,
+                                blurEnabled = settings.enableSoftGlowBlur,
+                                onSelect = { selectedTab = it },
+                            )
+                            tabContent(Modifier.weight(1f).fillMaxHeight())
+                        }
+                    } else {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            tabContent(Modifier.fillMaxSize())
+                            MiuixFloatingCapsuleBottomBar(
+                                items = navItems,
+                                selectedIndex = selectedTab,
+                                backdrop = sharedBackdrop,
+                                blurEnabled = settings.enableSoftGlowBlur,
+                                onSelect = { selectedTab = it },
+                                modifier = Modifier.align(Alignment.BottomCenter),
+                            )
+                        }
+                    }
+                }
+
+                // Layer 2: Subtle depth dimming scrim over Bookshelf during open/close transition
+                if (presentedBook != null) {
+                    val clipPathObj = remember { Path() }
+                    val coverTint = Color(presentedBook.coverTintHex)
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                val p = bookOpenAnim.value.coerceIn(0f, 1f)
+                                alpha = if (p < 0.998f) p * 0.34f else 0f
+                            }
+                            .background(Color.Black),
+                    )
+
+                    // Layer 3: Reader with HyperOS Nonlinear Rounded-Rect Mask Reveal / Collapse from Cover Bounds
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .drawWithContent {
+                                val p = bookOpenAnim.value.coerceIn(0f, 1f)
+                                if (p >= 0.998f) {
+                                    // Fully open: zero clipping/transform overhead for native 60fps reading
+                                    drawContent()
+                                    return@drawWithContent
+                                }
+                                if (p <= 0.002f) return@drawWithContent
+
+                                val fallbackW = rootWidthPx * 0.28f
+                                val fallbackH = fallbackW / 0.69f
+                                val startRect = launchCoverRect ?: Rect(
+                                    left = (rootWidthPx - fallbackW) / 2f,
+                                    top = (rootHeightPx - fallbackH) / 2f,
+                                    right = (rootWidthPx + fallbackW) / 2f,
+                                    bottom = (rootHeightPx + fallbackH) / 2f,
+                                )
+
+                                // Dual curves: position leads slightly ahead of size for organic HyperOS app launch arc
+                                val posP = HyperOsMotion.AppLaunchPosEasing.transform(p)
+                                val curW = lerp(startRect.width.coerceAtLeast(48f), size.width, p)
+                                val curH = lerp(startRect.height.coerceAtLeast(64f), size.height, p)
+                                val curCx = lerp(startRect.center.x, size.width / 2f, posP)
+                                val curCy = lerp(startRect.center.y, size.height / 2f, posP)
+                                val curLeft = curCx - curW / 2f
+                                val curTop = curCy - curH / 2f
+                                val curCorner = lerp(13.dp.toPx(), 0f, p)
+
+                                clipPathObj.rewind()
+                                clipPathObj.addRoundRect(
+                                    RoundRect(
+                                        left = curLeft,
+                                        top = curTop,
+                                        right = curLeft + curW,
+                                        bottom = curTop + curH,
+                                        cornerRadius = CornerRadius(curCorner, curCorner),
+                                    ),
+                                )
+
+                                clipPath(clipPathObj) {
+                                    // Smoothly scale reader content into the expanding mask window
+                                    val sx = (curW / size.width.coerceAtLeast(1f)).coerceAtLeast(0.05f)
+                                    val sy = (curH / size.height.coerceAtLeast(1f)).coerceAtLeast(0.05f)
+                                    withTransform({
+                                        translate(left = curLeft, top = curTop)
+                                        scale(scaleX = sx, scaleY = sy, pivot = Offset.Zero)
+                                    }) {
+                                        this@drawWithContent.drawContent()
+                                    }
+
+                                    // Brief cover-color morph veil at start of open / end of close
+                                    val veilAlpha = ((1f - p / 0.36f).coerceIn(0f, 1f)) * 0.88f
+                                    if (veilAlpha > 0.01f) {
+                                        drawRect(
+                                            color = coverTint.copy(alpha = veilAlpha),
+                                            topLeft = Offset(curLeft, curTop),
+                                            size = Size(curW, curH),
+                                        )
+                                    }
+                                }
+                            },
+                    ) {
                         TxtReaderScreen(
-                            book = currentOpenBook,
+                            book = presentedBook,
                             settings = settings,
                             isLandscape16x9 = isLandscape16x9,
                             onUpdateSettings = { updateSettings(it) },
                             onProgressChanged = { chIdx, charOffset, chTitle, total ->
                                 val now = PlatformBridge.currentTimeMillis()
                                 val updatedProgress = LegadoBookProgress(
-                                    name = currentOpenBook.name,
-                                    author = currentOpenBook.author,
+                                    name = presentedBook.name,
+                                    author = presentedBook.author,
                                     durChapterIndex = chIdx,
                                     durChapterPos = charOffset,
                                     durChapterTime = now,
                                     durChapterTitle = chTitle,
                                 )
-                                val nextMap = progressMap + (currentOpenBook.id to updatedProgress)
+                                val nextMap = progressMap + (presentedBook.id to updatedProgress)
                                 progressMap = nextMap
                                 savePersistedProgressMap(nextMap)
 
                                 books = books.map { item ->
-                                    if (item.id == currentOpenBook.id) {
+                                    if (item.id == presentedBook.id) {
                                         item.copy(
                                             durChapterIndex = chIdx,
                                             durChapterPos = charOffset,
@@ -316,129 +557,8 @@ fun MiuixReaderApp() {
                                     }
                                 }
                             },
-                            onBack = { activeBookId = null },
+                            onBack = { targetOpenBookId = null },
                         )
-                    } else {
-                        val navItems = remember {
-                            listOf(
-                                CapsuleNavItem("书架", MiuixReaderIcons.Bookshelf),
-                                CapsuleNavItem("统计", MiuixReaderIcons.Stats),
-                                CapsuleNavItem("设置", MiuixReaderIcons.Settings),
-                            )
-                        }
-                        val sharedBackdrop = rememberLayerBackdrop()
-
-                        val tabContent: @Composable (Modifier) -> Unit = { contentMod ->
-                            AnimatedContent(
-                                targetState = selectedTab,
-                                transitionSpec = {
-                                    val dir = if (targetState > initialState) 1 else -1
-                                    (fadeIn(tween(240, easing = HyperOsMotion.EaseOutQuint)) +
-                                        slideInHorizontally(tween(280, easing = HyperOsMotion.EaseOutQuint)) { dir * it / 8 })
-                                        .togetherWith(
-                                            fadeOut(tween(150)) +
-                                                slideOutHorizontally(tween(200)) { -dir * it / 12 },
-                                        )
-                                },
-                                label = "mainTabTransition",
-                                modifier = contentMod,
-                            ) { tab ->
-                                when (tab) {
-                                    0 -> BookshelfScreen(
-                                        books = books,
-                                        isLandscape16x9 = isLandscape16x9,
-                                        gridLayout = settings.gridLayout,
-                                        sortMode = settings.bookshelfSortMode,
-                                        blurEnabled = settings.enableSoftGlowBlur,
-                                        statusMessage = statusMessage,
-                                        sharedBackdrop = sharedBackdrop,
-                                        onToggleLayout = {
-                                            updateSettings(settings.copy(gridLayout = !settings.gridLayout))
-                                        },
-                                        onChangeSortMode = { mode ->
-                                            updateSettings(settings.copy(bookshelfSortMode = mode))
-                                        },
-                                        onImportBook = {
-                                            PlatformBridge.pickLocalBook { imported ->
-                                                if (imported != null) {
-                                                    mergeImportedFiles(listOf(imported))
-                                                    statusMessage = "已导入：${imported.fileName}"
-                                                }
-                                            }
-                                        },
-                                        onOpenBook = { book ->
-                                            statusMessage = null
-                                            activeBookId = book.id
-                                        },
-                                        onTogglePin = { book ->
-                                            updateBookFlags(book.id) { it.copy(isPinned = !it.isPinned) }
-                                            statusMessage = if (book.isPinned) "已取消置顶：${book.name}" else "已置顶：${book.name}"
-                                        },
-                                        onToggleFavorite = { book ->
-                                            updateBookFlags(book.id) { it.copy(isFavorite = !it.isFavorite) }
-                                            statusMessage = if (book.isFavorite) "已取消收藏：${book.name}" else "已加入收藏：${book.name}"
-                                        },
-                                        onSyncBookWebDav = { book ->
-                                            // Interface hook reserved for M4 dav4kmp <-> legado-with-MD3 WebDAV sync
-                                            val remoteFile = book.toLegadoProgress().remoteFileName()
-                                            statusMessage = "WebDAV 同步接口已就绪 ($remoteFile)，将在 M4 实装"
-                                        },
-                                        onDeleteBook = { book ->
-                                            deleteBook(book)
-                                        },
-                                    )
-
-                                    1 -> StatsScreen(
-                                        books = books,
-                                        blurEnabled = settings.enableSoftGlowBlur,
-                                        isLandscape16x9 = isLandscape16x9,
-                                        sharedBackdrop = sharedBackdrop,
-                                    )
-
-                                    else -> SettingsScreen(
-                                        settings = settings,
-                                        isLandscape16x9 = isLandscape16x9,
-                                        sharedBackdrop = sharedBackdrop,
-                                        onUpdateSettings = { updateSettings(it) },
-                                        onRescanSandbox = {
-                                            val scanned = PlatformBridge.scanSandboxBooks()
-                                            mergeImportedFiles(scanned)
-                                            statusMessage = "扫描完成，共发现 ${scanned.size} 个本地文件"
-                                            selectedTab = 0
-                                        },
-                                    )
-                                }
-                            }
-                        }
-
-                        if (isLandscape16x9) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .windowInsetsPadding(WindowInsets.safeDrawing),
-                            ) {
-                                HyperOsGlassSideRail(
-                                    items = navItems,
-                                    selectedIndex = selectedTab,
-                                    backdrop = sharedBackdrop,
-                                    blurEnabled = settings.enableSoftGlowBlur,
-                                    onSelect = { selectedTab = it },
-                                )
-                                tabContent(Modifier.weight(1f).fillMaxHeight())
-                            }
-                        } else {
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                tabContent(Modifier.fillMaxSize())
-                                MiuixFloatingCapsuleBottomBar(
-                                    items = navItems,
-                                    selectedIndex = selectedTab,
-                                    backdrop = sharedBackdrop,
-                                    blurEnabled = settings.enableSoftGlowBlur,
-                                    onSelect = { selectedTab = it },
-                                    modifier = Modifier.align(Alignment.BottomCenter),
-                                )
-                            }
-                        }
                     }
                 }
             }
@@ -464,9 +584,10 @@ private fun HyperOsGlassSideRail(
             .miuixSoftGlowSurface(
                 backdrop = backdrop,
                 shape = RoundedCornerShape(22.dp),
-                blurRadius = 18f,
+                blurRadius = 22f,
                 blurEnabled = blurEnabled,
                 elevation = 10.dp,
+                highlightSize = GlassHighlightSize.BIG,
             )
             .padding(horizontal = 6.dp, vertical = 10.dp),
     ) {

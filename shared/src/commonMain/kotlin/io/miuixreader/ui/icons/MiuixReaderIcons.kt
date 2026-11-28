@@ -282,4 +282,19 @@ object MiuixReaderIcons {
             }
         }
     }
+
+    val Check: ImageVector by lazy {
+        strokeIcon("Check") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.2f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(5.2f, 12.5f)
+                lineTo(9.8f, 17.1f)
+                lineTo(19.0f, 7.6f)
+            }
+        }
+    }
 }

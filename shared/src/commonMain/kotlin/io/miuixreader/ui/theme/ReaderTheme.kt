@@ -79,6 +79,13 @@ data class ReaderSettings(
     val fontSizeSp: Float = 17.5f,
     val lineHeightMultiplier: Float = 1.65f,
     val letterSpacingSp: Float = 0.4f,
+    val paragraphSpacingDp: Float = 10f,
+    val leftPaddingDp: Float = 18f,
+    val rightPaddingDp: Float = 18f,
+    val topPaddingDp: Float = 10f,
+    val bottomPaddingDp: Float = 10f,
+    val firstLineIndentSpaces: Int = 2, // 0..4 全角格
+    // Legacy fields preserved with defaults for seamless JSON deserialization
     val horizontalPaddingDp: Float = 18f,
     val verticalPaddingDp: Float = 10f,
     val paragraphGapEnabled: Boolean = true,
