@@ -60,6 +60,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
@@ -81,6 +82,7 @@ import io.miuixreader.ui.miuix.GlassHighlightSize
 import io.miuixreader.ui.miuix.HyperOsMotion
 import io.miuixreader.ui.miuix.LocalGlassAppearance
 import io.miuixreader.ui.miuix.MiuixFloatingCapsuleBottomBar
+import io.miuixreader.ui.miuix.hyperOsPressScale
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
 import io.miuixreader.ui.sample.SampleBooks
 import io.miuixreader.ui.screens.BookshelfScreen
@@ -104,18 +106,55 @@ import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
+import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import kotlin.math.PI
+import kotlin.math.sin
 
 private const val PREF_KEY_SETTINGS = "miuix_reader_settings_v2"
 private const val PREF_KEY_PROGRESS_MAP = "miuix_reader_progress_map_v1"
 private const val PREF_KEY_BOOK_FLAGS = "miuix_reader_book_flags_v1"
 private const val PREF_KEY_DELETED_IDS = "miuix_reader_deleted_ids_v1"
+private const val PREF_KEY_RESTORED_ANDROID_BOOKS = "miuix_reader_restored_android_books_v1"
 
 @Serializable
 private data class BookUserFlags(
     val isPinned: Boolean = false,
     val isFavorite: Boolean = false,
+    val readTimeMillis: Long = 0L,
 )
+
+@Serializable
+private data class RestoredAndroidBook(
+    val id: String,
+    val name: String,
+    val author: String = "",
+    val formatName: String = BookFormat.TXT.name,
+    val coverTintHex: Long = 0xFF2B6DE9,
+    val durChapterIndex: Int = 0,
+    val durChapterPos: Int = 0,
+    val durChapterTitle: String = "",
+    val totalChapters: Int = 1,
+    val durChapterTime: Long = 0L,
+    val readTimeMillis: Long = 0L,
+) {
+    fun toLocalBook(): LocalBook = LocalBook(
+        id = id,
+        name = name,
+        author = author,
+        format = runCatching { BookFormat.valueOf(formatName) }.getOrDefault(BookFormat.TXT),
+        filePath = null,
+        coverTintHex = coverTintHex,
+        durChapterIndex = durChapterIndex,
+        durChapterPos = durChapterPos,
+        durChapterTitle = durChapterTitle,
+        totalChapters = totalChapters.coerceAtLeast(1),
+        durChapterTime = durChapterTime,
+        readTimeMillis = readTimeMillis,
+        syncedFromWebDav = true,
+        isCloudPlaceholder = true,
+    )
+}
 
 private val AppJson = Json {
     ignoreUnknownKeys = true
@@ -171,12 +210,23 @@ private fun saveDeletedIds(ids: Set<String>) {
     runCatching { PlatformBridge.saveString(PREF_KEY_DELETED_IDS, AppJson.encodeToString(ids)) }
 }
 
+private fun loadRestoredAndroidBooks(): List<RestoredAndroidBook> {
+    val raw = PlatformBridge.loadString(PREF_KEY_RESTORED_ANDROID_BOOKS) ?: return emptyList()
+    return runCatching { AppJson.decodeFromString<List<RestoredAndroidBook>>(raw) }
+        .getOrDefault(emptyList())
+}
+
+private fun saveRestoredAndroidBooks(list: List<RestoredAndroidBook>) {
+    runCatching { PlatformBridge.saveString(PREF_KEY_RESTORED_ANDROID_BOOKS, AppJson.encodeToString(list)) }
+}
+
 @Composable
 fun MiuixReaderApp() {
     var settings by remember { mutableStateOf(loadPersistedSettings()) }
     var progressMap by remember { mutableStateOf(loadPersistedProgressMap()) }
     var bookFlags by remember { mutableStateOf(loadBookFlags()) }
     var deletedIds by remember { mutableStateOf(loadDeletedIds()) }
+    var restoredAndroidBooks by remember { mutableStateOf(loadRestoredAndroidBooks()) }
 
     fun hydrateBook(book: LocalBook): LocalBook {
         val saved = progressMap[book.id]
@@ -188,23 +238,33 @@ fun MiuixReaderApp() {
             durChapterTime = saved?.durChapterTime ?: book.durChapterTime,
             isPinned = flags?.isPinned ?: book.isPinned,
             isFavorite = flags?.isFavorite ?: book.isFavorite,
+            readTimeMillis = maxOf(book.readTimeMillis, flags?.readTimeMillis ?: 0L),
         )
     }
 
     var books by remember {
         mutableStateOf(
-            SampleBooks.builtInSamples()
+            (
+                restoredAndroidBooks.map { it.toLocalBook() } +
+                    SampleBooks.builtInSamples()
+                )
                 .filter { it.id !in deletedIds }
                 .map { hydrateBook(it) },
         )
     }
 
-    // HyperOS / Miuix nonlinear book open/close animation state
+    // HyperOS / Miuix nonlinear book open/close animation state + LIVE unscaled cover rects
     var targetOpenBookId by remember { mutableStateOf<String?>(null) }
     var presentedBookId by remember { mutableStateOf<String?>(null) }
     var isOpeningAnim by remember { mutableStateOf(false) }
     var launchCoverRect by remember { mutableStateOf<Rect?>(null) }
+    val liveCoverRects = remember { mutableMapOf<String, Rect>() }
     val bookOpenAnim = remember { Animatable(0f) }
+
+    // Interactive prompt when tapping a restored Android backup book whose raw file isn't on iPhone yet
+    var pendingCloudBook by remember { mutableStateOf<LocalBook?>(null) }
+    var cloudBindStatus by remember { mutableStateOf<String?>(null) }
+    var cloudBindBusy by remember { mutableStateOf(false) }
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -239,18 +299,23 @@ fun MiuixReaderApp() {
         }
     }
 
-    fun applyAndroidBackup(payload: BackupRestorePayload): String {
+    fun applyAndroidBackup(payload: BackupRestorePayload, includeOnlineBooks: Boolean = false): String {
         val readTimeByTitle = payload.readRecords
             .groupBy { BookFilenameParser.normalizedTitleKey(it.bookName) }
             .mapValues { (_, list) -> list.sumOf { it.readTime } }
 
         val updatedProgress = progressMap.toMutableMap()
+        val updatedFlags = bookFlags.toMutableMap()
         var matchedBooksCount = 0
 
-        val nextBooks = books.map { local ->
+        // 1. Update existing real local books on iPhone
+        val realLocalKeys = mutableSetOf<String>()
+        val updatedExistingBooks = books.map { local ->
             if (local.sampleContent != null) return@map local
             val localKey = BookFilenameParser.normalizedTitleKey(local.name)
-            // Prefer loc_book entries first, then fall back to any matching title on Android shelf
+            if (!local.isCloudPlaceholder && localKey.isNotEmpty()) {
+                realLocalKeys.add(localKey)
+            }
             val match = payload.localBookEntries.firstOrNull {
                 BookFilenameParser.normalizedTitleKey(it.name) == localKey
             } ?: payload.allBookshelfEntries.firstOrNull {
@@ -260,15 +325,17 @@ fun MiuixReaderApp() {
             val syncedReadTime = readTimeByTitle[localKey] ?: local.readTimeMillis
 
             if (match != null) {
-                matchedBooksCount++
+                if (!local.isCloudPlaceholder) matchedBooksCount++
                 val takeRemote = match.durChapterTime >= local.durChapterTime ||
                     (local.durChapterIndex == 0 && match.durChapterIndex > 0)
                 val finalIdx = if (takeRemote) match.durChapterIndex else local.durChapterIndex
                 val finalPos = if (takeRemote) match.durChapterPos else local.durChapterPos
                 val finalTitle = if (takeRemote) (match.durChapterTitle ?: local.durChapterTitle) else local.durChapterTitle
                 val finalTime = maxOf(match.durChapterTime, local.durChapterTime)
+                val finalTotal = maxOf(local.totalChapters, match.totalChapterNum.coerceAtLeast(1))
                 val finalName = match.name.ifBlank { local.name }
                 val finalAuthor = match.author.ifBlank { local.author }
+                val finalReadTime = maxOf(local.readTimeMillis, syncedReadTime)
 
                 updatedProgress[local.id] = LegadoBookProgress(
                     name = finalName,
@@ -278,28 +345,107 @@ fun MiuixReaderApp() {
                     durChapterTime = finalTime,
                     durChapterTitle = finalTitle.ifBlank { null },
                 )
+                val curFlags = updatedFlags[local.id] ?: BookUserFlags()
+                updatedFlags[local.id] = curFlags.copy(readTimeMillis = finalReadTime)
+
                 local.copy(
                     name = finalName,
                     author = finalAuthor,
                     durChapterIndex = finalIdx,
                     durChapterPos = finalPos,
                     durChapterTitle = finalTitle,
+                    totalChapters = finalTotal,
                     durChapterTime = finalTime,
-                    readTimeMillis = maxOf(local.readTimeMillis, syncedReadTime),
+                    readTimeMillis = finalReadTime,
                     syncedFromWebDav = true,
                 )
             } else if (syncedReadTime > local.readTimeMillis) {
+                val curFlags = updatedFlags[local.id] ?: BookUserFlags()
+                updatedFlags[local.id] = curFlags.copy(readTimeMillis = syncedReadTime)
                 local.copy(readTimeMillis = syncedReadTime)
             } else {
                 local
             }
         }
 
+        // 2. Restore missing Android bookshelf books directly onto the iOS bookshelf & persist them!
+        val entriesToRestore = if (includeOnlineBooks) {
+            payload.allBookshelfEntries
+        } else {
+            payload.localBookEntries.ifEmpty { payload.allBookshelfEntries }
+        }
+        val restoredById = restoredAndroidBooks.associateBy { it.id }.toMutableMap()
+        val existingIds = updatedExistingBooks.map { it.id }.toMutableSet()
+        val addedBooks = mutableListOf<LocalBook>()
+        var nextDeleted = deletedIds
+
+        entriesToRestore.forEachIndexed { idx, entry ->
+            val rawName = entry.name.trim()
+            if (rawName.isBlank()) return@forEachIndexed
+            val key = BookFilenameParser.normalizedTitleKey(rawName)
+            if (key.isEmpty() || key in realLocalKeys) return@forEachIndexed
+
+            val id = "android-$key"
+            if (id in nextDeleted) {
+                nextDeleted = nextDeleted - id
+            }
+            val lowerUrl = entry.bookUrl.lowercase()
+            val inferredFormat = when {
+                lowerUrl.endsWith(".epub") -> BookFormat.EPUB
+                lowerUrl.endsWith(".pdf") -> BookFormat.PDF
+                else -> BookFormat.TXT
+            }
+            val readTime = readTimeByTitle[key] ?: 0L
+            val existingSaved = restoredById[id]
+            val tint = existingSaved?.coverTintHex
+                ?: CoverPalettePool[(updatedExistingBooks.size + idx) % CoverPalettePool.size]
+
+            val restoredRecord = RestoredAndroidBook(
+                id = id,
+                name = rawName,
+                author = entry.author.trim(),
+                formatName = inferredFormat.name,
+                coverTintHex = tint,
+                durChapterIndex = entry.durChapterIndex,
+                durChapterPos = entry.durChapterPos,
+                durChapterTitle = entry.durChapterTitle.orEmpty(),
+                totalChapters = entry.totalChapterNum.coerceAtLeast(1),
+                durChapterTime = entry.durChapterTime,
+                readTimeMillis = maxOf(readTime, existingSaved?.readTimeMillis ?: 0L),
+            )
+            restoredById[id] = restoredRecord
+            updatedProgress[id] = LegadoBookProgress(
+                name = restoredRecord.name,
+                author = restoredRecord.author,
+                durChapterIndex = restoredRecord.durChapterIndex,
+                durChapterPos = restoredRecord.durChapterPos,
+                durChapterTime = restoredRecord.durChapterTime,
+                durChapterTitle = restoredRecord.durChapterTitle.ifBlank { null },
+            )
+            val curFlags = updatedFlags[id] ?: BookUserFlags()
+            updatedFlags[id] = curFlags.copy(readTimeMillis = restoredRecord.readTimeMillis)
+
+            if (id !in existingIds) {
+                existingIds.add(id)
+                addedBooks.add(hydrateBook(restoredRecord.toLocalBook()))
+            }
+        }
+
+        if (nextDeleted != deletedIds) {
+            deletedIds = nextDeleted
+            saveDeletedIds(nextDeleted)
+        }
+        val persistedRestored = restoredById.values.toList()
+        restoredAndroidBooks = persistedRestored
+        saveRestoredAndroidBooks(persistedRestored)
         progressMap = updatedProgress
         savePersistedProgressMap(updatedProgress)
-        books = nextBooks
+        bookFlags = updatedFlags
+        saveBookFlags(updatedFlags)
+
+        books = addedBooks + updatedExistingBooks
         val totalMin = (payload.readRecords.sumOf { it.readTime } / 60_000L).coerceAtLeast(0L)
-        val msg = "已恢复 ${payload.backupFileName}：安卓书架 ${payload.allBookshelfEntries.size} 本（本地书 ${payload.localBookEntries.size} 本，累计阅读 ${totalMin} 分钟），已匹配同步本机 $matchedBooksCount 本进度！"
+        val msg = "已恢复 ${payload.backupFileName}：新增 ${addedBooks.size} 本至书架、同步 ${matchedBooksCount} 本本地书进度（累计阅读 ${totalMin} 分钟）"
         webDavStatusSummary = msg
         statusMessage = msg
         return msg
@@ -357,13 +503,13 @@ fun MiuixReaderApp() {
             presentedBookId = openingId
             isOpeningAnim = true
             bookOpenAnim.snapTo(0f)
-            // Yield 1 frame so Reader mounts cleanly at p=0f before the Folme spring starts!
+            // Yield 1 frame so Reader mounts cleanly at p=0f before HyperOS launch spring starts!
             withFrameNanos {}
             bookOpenAnim.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.88f,
-                    stiffness = 220f,
+                    dampingRatio = 0.94f,
+                    stiffness = 290f,
                     visibilityThreshold = 0.0005f,
                 ),
             )
@@ -378,12 +524,21 @@ fun MiuixReaderApp() {
         } else if (presentedBookId != null) {
             val closingId = presentedBookId
             isOpeningAnim = false
-            // Dignified, silky Miuix close glide (~480ms): critically cushioned without fussy bouncing!
+            // Snapshot LIVE cover slot rect BEFORE closing! If reading moved this book to Slot #0,
+            // it glides straight into Slot #0 instead of its stale pre-open position (ZERO flash!).
+            if (closingId != null) {
+                liveCoverRects[closingId]?.takeIf {
+                    it.width > 1f && it.height > 1f && it.bottom > 0f
+                }?.let { freshRect ->
+                    launchCoverRect = freshRect
+                }
+            }
+            // HyperOS frame-calibrated close curve (~390ms): fast rounded detachment, silky deceleration!
             bookOpenAnim.animateTo(
                 targetValue = 0f,
                 animationSpec = spring(
-                    dampingRatio = 0.86f,
-                    stiffness = 175f,
+                    dampingRatio = 0.91f,
+                    stiffness = 245f,
                     visibilityThreshold = 0.0005f,
                 ),
             )
@@ -422,13 +577,26 @@ fun MiuixReaderApp() {
         val nextDeleted = deletedIds + book.id
         deletedIds = nextDeleted
         saveDeletedIds(nextDeleted)
+        if (book.isCloudPlaceholder) {
+            val nextRestored = restoredAndroidBooks.filterNot { it.id == book.id }
+            restoredAndroidBooks = nextRestored
+            saveRestoredAndroidBooks(nextRestored)
+        }
         books = books.filterNot { it.id == book.id }
         statusMessage = "已删除：${book.name}"
     }
 
-    fun mergeImportedFiles(files: List<ImportedBookFile>) {
-        if (files.isEmpty()) return
+    fun mergeImportedFiles(
+        files: List<ImportedBookFile>,
+        forceBindPlaceholder: LocalBook? = null,
+    ): LocalBook? {
+        if (files.isEmpty()) return null
         val existingPaths = books.mapNotNull { it.filePath }.toSet()
+        val placeholdersToRemove = mutableSetOf<String>()
+        var updatedProgress = progressMap
+        var updatedFlags = bookFlags
+        var lastAdded: LocalBook? = null
+
         val additions = files
             .filter { it.filePath !in existingPaths }
             .mapIndexed { idx, file ->
@@ -438,20 +606,73 @@ fun MiuixReaderApp() {
                     deletedIds = deletedIds - id
                     saveDeletedIds(deletedIds)
                 }
+                val fileKey = BookFilenameParser.normalizedTitleKey(parsed.title)
+                val matchedPlaceholder = forceBindPlaceholder ?: books.firstOrNull { b ->
+                    b.isCloudPlaceholder &&
+                        BookFilenameParser.normalizedTitleKey(b.name).let { pk ->
+                            pk.isNotEmpty() && (pk == fileKey || fileKey.startsWith(pk) || pk.startsWith(fileKey))
+                        }
+                }
+                if (matchedPlaceholder != null) {
+                    placeholdersToRemove.add(matchedPlaceholder.id)
+                }
                 val rawBook = LocalBook(
                     id = id,
-                    name = parsed.title,
-                    author = parsed.author,
+                    name = matchedPlaceholder?.name?.ifBlank { parsed.title } ?: parsed.title,
+                    author = matchedPlaceholder?.author?.ifBlank { parsed.author } ?: parsed.author,
                     format = file.format,
                     filePath = file.filePath,
-                    coverTintHex = CoverPalettePool[(books.size + idx) % CoverPalettePool.size],
-                    durChapterTime = PlatformBridge.currentTimeMillis(),
+                    coverTintHex = matchedPlaceholder?.coverTintHex
+                        ?: CoverPalettePool[(books.size + idx) % CoverPalettePool.size],
+                    durChapterIndex = matchedPlaceholder?.durChapterIndex ?: 0,
+                    durChapterPos = matchedPlaceholder?.durChapterPos ?: 0,
+                    durChapterTitle = matchedPlaceholder?.durChapterTitle.orEmpty(),
+                    totalChapters = matchedPlaceholder?.totalChapters ?: 1,
+                    durChapterTime = matchedPlaceholder?.durChapterTime?.takeIf { it > 0L }
+                        ?: PlatformBridge.currentTimeMillis(),
+                    readTimeMillis = matchedPlaceholder?.readTimeMillis ?: 0L,
+                    isPinned = matchedPlaceholder?.isPinned ?: false,
+                    isFavorite = matchedPlaceholder?.isFavorite ?: false,
+                    syncedFromWebDav = matchedPlaceholder != null,
                 )
-                hydrateBook(rawBook)
+                val hydrated = hydrateBook(rawBook)
+                if (matchedPlaceholder != null) {
+                    updatedProgress = updatedProgress + (
+                        id to LegadoBookProgress(
+                            name = hydrated.name,
+                            author = hydrated.author,
+                            durChapterIndex = hydrated.durChapterIndex,
+                            durChapterPos = hydrated.durChapterPos,
+                            durChapterTime = hydrated.durChapterTime,
+                            durChapterTitle = hydrated.durChapterTitle.ifBlank { null },
+                        )
+                        )
+                    updatedFlags = updatedFlags + (
+                        id to BookUserFlags(
+                            isPinned = hydrated.isPinned,
+                            isFavorite = hydrated.isFavorite,
+                            readTimeMillis = hydrated.readTimeMillis,
+                        )
+                        )
+                }
+                lastAdded = hydrated
+                hydrated
             }
-        if (additions.isNotEmpty()) {
-            books = additions + books
+
+        if (placeholdersToRemove.isNotEmpty()) {
+            val nextRestored = restoredAndroidBooks.filterNot { it.id in placeholdersToRemove }
+            restoredAndroidBooks = nextRestored
+            saveRestoredAndroidBooks(nextRestored)
+            progressMap = updatedProgress
+            savePersistedProgressMap(updatedProgress)
+            bookFlags = updatedFlags
+            saveBookFlags(updatedFlags)
         }
+
+        if (additions.isNotEmpty()) {
+            books = additions + books.filterNot { it.id in placeholdersToRemove }
+        }
+        return lastAdded
     }
 
     LaunchedEffect(Unit) {
@@ -512,18 +733,26 @@ fun MiuixReaderApp() {
                     }
                     val sharedBackdrop = rememberLayerBackdrop()
 
-                    // Layer 1: Home (Bookshelf / Stats / Settings) — crisp GPU scale recede, ZERO full-res BlurEffect!
+                    // Layer 1: Home (Bookshelf / Stats / Settings) — HyperOS smooth scale recede (1.0 -> 0.91)
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
                                 val p = bookOpenAnim.value.coerceIn(0f, 1f)
                                 if (p > 0.001f && p < 0.998f) {
-                                    val bgScale = lerp(1.0f, 0.92f, p)
+                                    val bgCurve = if (targetOpenBookId == null) {
+                                        1f - HyperOsMotion.HyperOsClosePos.transform(1f - p)
+                                    } else {
+                                        HyperOsMotion.EaseOutQuint.transform(p)
+                                    }
+                                    val bgScale = lerp(1.0f, 0.91f, bgCurve)
                                     scaleX = bgScale
                                     scaleY = bgScale
                                     alpha = 1f
                                 } else if (p >= 0.998f) {
+                                    // Keep scale at exact 1f while hidden so Bookshelf layout reports unscaled cover rects!
+                                    scaleX = 1f
+                                    scaleY = 1f
                                     alpha = 0f
                                 } else {
                                     scaleX = 1f
@@ -557,6 +786,13 @@ fun MiuixReaderApp() {
                                         statusMessage = statusMessage,
                                         sharedBackdrop = sharedBackdrop,
                                         hiddenBookId = presentedBookId,
+                                        onBookCoverRectChanged = { id, rect ->
+                                            val p = bookOpenAnim.value
+                                            // Record ONLY unscaled resting cover rects (p≈0 or p≈1)!
+                                            if (p <= 0.002f || p >= 0.996f) {
+                                                liveCoverRects[id] = rect
+                                            }
+                                        },
                                         onToggleLayout = {
                                             updateSettings(settings.copy(gridLayout = !settings.gridLayout))
                                         },
@@ -573,8 +809,14 @@ fun MiuixReaderApp() {
                                         },
                                         onOpenBook = { book, coverRect ->
                                             statusMessage = null
-                                            launchCoverRect = coverRect
-                                            targetOpenBookId = book.id
+                                            if (book.isCloudPlaceholder) {
+                                                cloudBindStatus = null
+                                                cloudBindBusy = false
+                                                pendingCloudBook = book
+                                            } else {
+                                                launchCoverRect = coverRect ?: liveCoverRects[book.id]
+                                                targetOpenBookId = book.id
+                                            }
                                         },
                                         onTogglePin = { book ->
                                             updateBookFlags(book.id) { it.copy(isPinned = !it.isPinned) }
@@ -647,8 +889,11 @@ fun MiuixReaderApp() {
                                                 }
                                             }
                                         },
-                                        onAndroidBackupRestored = { payload ->
-                                            applyAndroidBackup(payload)
+                                        onAndroidBackupRestored = { payload, includeOnline ->
+                                            applyAndroidBackup(payload, includeOnlineBooks = includeOnline)
+                                        },
+                                        onNavigateToBookshelf = {
+                                            selectedTab = 0
                                         },
                                         onRemoteBookDownloaded = { imported ->
                                             mergeImportedFiles(listOf(imported))
@@ -740,7 +985,7 @@ fun MiuixReaderApp() {
                             )
                         }
 
-                        // Reader with HyperOS Nonlinear Mask & Clean Early Content Fade-Out (ZERO miniature text ghosting!)
+                        // Reader with HyperOS 3 Frame-Calibrated Nonlinear Mask (decoupled pos/W/H + squircle corners!)
                         val paperBg = settings.palette.background
                         Box(
                             modifier = Modifier
@@ -753,41 +998,35 @@ fun MiuixReaderApp() {
                                         return@drawWithContent
                                     }
 
-                                    // Gentle single-cushion settle (max ~1.8% compression, zero jittery bounce!)
-                                    val settleScale = if (rawP < 0f) {
-                                        (1f + rawP * 0.55f).coerceIn(0.975f, 1f)
-                                    } else {
-                                        1f
-                                    }
-                                    val posP = HyperOsMotion.AppLaunchPosEasing.transform(clampedP)
-                                    val curW = lerp(startRect.width.coerceAtLeast(48f), size.width, clampedP) * settleScale
-                                    val curH = lerp(startRect.height.coerceAtLeast(64f), size.height, clampedP) * settleScale
-                                    val curCx = lerp(startRect.center.x, size.width / 2f, posP)
-                                    val curCy = lerp(startRect.center.y, size.height / 2f, posP)
-                                    val curLeft = curCx - curW / 2f
-                                    val curTop = curCy - curH / 2f
-                                    val curCorner = lerp(13.dp.toPx(), 0f, clampedP)
+                                    val frame = computeHyperOsCardFrame(
+                                        rawP = rawP,
+                                        isClosing = isClosing,
+                                        startRect = startRect,
+                                        screenW = size.width,
+                                        screenH = size.height,
+                                        densityPx = this.density,
+                                    )
 
                                     clipPathObj.rewind()
                                     clipPathObj.addRoundRect(
                                         RoundRect(
-                                            left = curLeft,
-                                            top = curTop,
-                                            right = curLeft + curW,
-                                            bottom = curTop + curH,
-                                            cornerRadius = CornerRadius(curCorner, curCorner),
+                                            left = frame.left,
+                                            top = frame.top,
+                                            right = frame.left + frame.width,
+                                            bottom = frame.top + frame.height,
+                                            cornerRadius = CornerRadius(frame.cornerPx, frame.cornerPx),
                                         ),
                                     )
 
                                     clipPath(clipPathObj) {
                                         // Solid paper foundation prevents any background bleed during crossfade
                                         drawRect(color = paperBg)
-                                        // During close, skip drawing scaled miniature text once cover is fully solid!
-                                        if (!isClosing || clampedP > 0.34f) {
-                                            val sx = (curW / size.width.coerceAtLeast(1f)).coerceAtLeast(0.05f)
-                                            val sy = (curH / size.height.coerceAtLeast(1f)).coerceAtLeast(0.05f)
+                                        // During close, skip drawing scaled miniature text once cover is 100% solid (Frames 223-227)!
+                                        if (!isClosing || clampedP > 0.26f) {
+                                            val sx = (frame.width / size.width.coerceAtLeast(1f)).coerceAtLeast(0.05f)
+                                            val sy = (frame.height / size.height.coerceAtLeast(1f)).coerceAtLeast(0.05f)
                                             withTransform({
-                                                translate(left = curLeft, top = curTop)
+                                                translate(left = frame.left, top = frame.top)
                                                 scale(scaleX = sx, scaleY = sy, pivot = Offset.Zero)
                                             }) {
                                                 this@drawWithContent.drawContent()
@@ -802,11 +1041,11 @@ fun MiuixReaderApp() {
                                     .graphicsLayer {
                                         val p = bookOpenAnim.value.coerceIn(0f, 1f)
                                         alpha = if (isClosing) {
-                                            // Fade book text out early (1.0 -> 0.0 over p=0.78..0.36) so ZERO miniature text ghosting!
-                                            ((p - 0.36f) / 0.42f).coerceIn(0f, 1f)
+                                            // Frame 220..223: crisp while card is large, fades cleanly out over p=0.56..0.28!
+                                            ((p - 0.28f) / 0.28f).coerceIn(0f, 1f)
                                         } else {
-                                            // Fade book text cleanly in as cover unfolds
-                                            ((p - 0.12f) / 0.36f).coerceIn(0f, 1f)
+                                            // Frame 165..167: fast clean emergence as card expands
+                                            ((p - 0.08f) / 0.28f).coerceIn(0f, 1f)
                                         }
                                     },
                             ) {
@@ -849,7 +1088,8 @@ fun MiuixReaderApp() {
                             }
                         }
 
-                        // Solid Matte Flying Book Cover: takes over cleanly to 100% opaque by p=0.44 on close!
+                        // Solid Matte Flying Book Cover: pixel-locked to Reader Mask frame!
+                        // Matches HyperOS Frame 165-167 (fast fade-out on open) & Frame 221-227 (solid glide into exact slot)!
                         if (showCoverOverlay) {
                             val startWidthDp = with(density) { startRect.width.coerceAtLeast(48f).toDp() }
                             val startHeightDp = with(density) { startRect.height.coerceAtLeast(64f).toDp() }
@@ -860,35 +1100,242 @@ fun MiuixReaderApp() {
                                     .graphicsLayer {
                                         val rawP = bookOpenAnim.value
                                         val clampedP = rawP.coerceIn(0f, 1f)
-                                        val settleScale = if (rawP < 0f) {
-                                            (1f + rawP * 0.55f).coerceIn(0.975f, 1f)
-                                        } else {
-                                            1f
-                                        }
-                                        val posP = HyperOsMotion.AppLaunchPosEasing.transform(clampedP)
-                                        val curW = lerp(startRect.width.coerceAtLeast(48f), rootWidthPx, clampedP) * settleScale
-                                        val curH = lerp(startRect.height.coerceAtLeast(64f), rootHeightPx, clampedP) * settleScale
-                                        val curCx = lerp(startRect.center.x, rootWidthPx / 2f, posP)
-                                        val curCy = lerp(startRect.center.y, rootHeightPx / 2f, posP)
+                                        val frame = computeHyperOsCardFrame(
+                                            rawP = rawP,
+                                            isClosing = isClosing,
+                                            startRect = startRect,
+                                            screenW = rootWidthPx,
+                                            screenH = rootHeightPx,
+                                            densityPx = this.density,
+                                        )
                                         transformOrigin = TransformOrigin(0f, 0f)
-                                        translationX = curCx - curW / 2f
-                                        translationY = curCy - curH / 2f
-                                        scaleX = curW / startRect.width.coerceAtLeast(48f)
-                                        scaleY = curH / startRect.height.coerceAtLeast(64f)
+                                        translationX = frame.left
+                                        translationY = frame.top
+                                        scaleX = frame.width / startRect.width.coerceAtLeast(48f)
+                                        scaleY = frame.height / startRect.height.coerceAtLeast(64f)
                                         alpha = if (isClosing) {
-                                            // Reaches 100% SOLID opaque by p=0.44 so second half of glide is pure clean cover!
-                                            ((0.80f - clampedP) / 0.36f).coerceIn(0f, 1f)
+                                            // Frame 221..223: fades IN smoothly over p=0.54..0.28, 100% SOLID for final glide!
+                                            ((0.54f - clampedP) / 0.26f).coerceIn(0f, 1f)
                                         } else {
-                                            ((0.40f - clampedP) / 0.40f).coerceIn(0f, 1f)
+                                            // Frame 165..167: cover fades OUT rapidly over p=0.00..0.30
+                                            ((0.30f - clampedP) / 0.30f).coerceIn(0f, 1f)
                                         }
                                     },
                             )
+                        }
+                    }
+
+                    // Interactive Bind Sheet when tapping a restored Android Backup cloud book on Bookshelf
+                    val activeCloudBook = pendingCloudBook
+                    OverlayBottomSheet(
+                        show = activeCloudBook != null,
+                        title = activeCloudBook?.name ?: "云端备份书籍",
+                        insideMargin = DpSize(16.dp, 0.dp),
+                        defaultWindowInsetsPadding = false,
+                        onDismissRequest = {
+                            if (!cloudBindBusy) pendingCloudBook = null
+                        },
+                    ) {
+                        if (activeCloudBook != null) {
+                            val pct = (activeCloudBook.progressPercent * 100).toInt()
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 32.dp),
+                            ) {
+                                Text(
+                                    text = buildString {
+                                        if (activeCloudBook.author.isNotBlank()) append("作者：${activeCloudBook.author} · ")
+                                        append(activeCloudBook.durChapterTitle.ifBlank { "第 ${activeCloudBook.durChapterIndex + 1} 章" })
+                                        if (pct > 0) append(" ($pct%)")
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = "该书籍已从安卓 Legado 云端备份恢复（已保留你的阅读进度）。因 backup*.zip 不包含书籍原文件，请从「文件」导入一次对应 TXT/EPUB，系统将自动绑定此进度并立即打开续读。",
+                                    fontSize = 12.sp,
+                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                )
+                                if (!cloudBindStatus.isNullOrBlank()) {
+                                    Text(
+                                        text = cloudBindStatus!!,
+                                        fontSize = 12.sp,
+                                        color = MiuixTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(MiuixTheme.colorScheme.surfaceContainer)
+                                            .hyperOsPressScale(hapticOnTap = true) {
+                                                if (cloudBindBusy) return@hyperOsPressScale
+                                                val cfg = settings.toWebDavConfig()
+                                                if (!cfg.isConfigured) {
+                                                    cloudBindStatus = "请先在「设置 -> WebDAV」配置账号密码"
+                                                    return@hyperOsPressScale
+                                                }
+                                                cloudBindBusy = true
+                                                cloudBindStatus = "正在检索 WebDAV books/ 目录…"
+                                                appScope.launch {
+                                                    val listRes = WebDavSyncEngine.listRemoteBooks(cfg)
+                                                    val targetKey = BookFilenameParser.normalizedTitleKey(activeCloudBook.name)
+                                                    val remoteMatch = listRes.getOrNull()?.firstOrNull { r ->
+                                                        val rk = BookFilenameParser.normalizedTitleKey(r.fileName)
+                                                        rk.isNotEmpty() && (rk == targetKey || rk.startsWith(targetKey) || targetKey.startsWith(rk))
+                                                    }
+                                                    if (remoteMatch == null) {
+                                                        cloudBindBusy = false
+                                                        cloudBindStatus = "云端 books/ 暂未找到匹配原文件，请点击右侧从本机「文件」导入"
+                                                    } else {
+                                                        cloudBindStatus = "找到云端原文件 ${remoteMatch.fileName}，正在下载…"
+                                                        val dl = WebDavSyncEngine.downloadRemoteBook(cfg, remoteMatch)
+                                                        cloudBindBusy = false
+                                                        dl.fold(
+                                                            onSuccess = { imported ->
+                                                                val bound = mergeImportedFiles(listOf(imported), forceBindPlaceholder = activeCloudBook)
+                                                                pendingCloudBook = null
+                                                                if (bound != null) {
+                                                                    statusMessage = "已下载并续接进度：${bound.name}"
+                                                                    launchCoverRect = liveCoverRects[activeCloudBook.id]
+                                                                    targetOpenBookId = bound.id
+                                                                }
+                                                            },
+                                                            onFailure = { err ->
+                                                                cloudBindStatus = err.message ?: "下载失败"
+                                                            },
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            .padding(vertical = 13.dp),
+                                    ) {
+                                        Text(
+                                            text = if (cloudBindBusy) "检索中…" else "检查云端 books/",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                        )
+                                    }
+
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .weight(1.25f)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(MiuixTheme.colorScheme.primary)
+                                            .hyperOsPressScale(hapticOnTap = true) {
+                                                if (cloudBindBusy) return@hyperOsPressScale
+                                                val placeholder = activeCloudBook
+                                                PlatformBridge.pickLocalBook { imported ->
+                                                    if (imported != null) {
+                                                        val bound = mergeImportedFiles(
+                                                            listOf(imported),
+                                                            forceBindPlaceholder = placeholder,
+                                                        )
+                                                        pendingCloudBook = null
+                                                        if (bound != null) {
+                                                            statusMessage = "已绑定安卓进度：${bound.name}"
+                                                            launchCoverRect = liveCoverRects[placeholder.id]
+                                                            targetOpenBookId = bound.id
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .padding(vertical = 13.dp),
+                                    ) {
+                                        Text(
+                                            text = "从「文件」导入并续读",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MiuixTheme.colorScheme.onPrimary,
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
+}
+
+private data class HyperOsCardFrame(
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float,
+    val cornerPx: Float,
+)
+
+/**
+ * Shared frame-by-frame calibrated HyperOS 3 open/close geometry solver (30fps video audited):
+ * - Open: explosive fast-out launch, position leads size slightly, mid-flight squircle corner swell -> 0dp.
+ * - Close: immediate rounded-card detachment (~32dp), height contracts faster than width early on,
+ *   then decelerates smoothly into the exact live cover slot with a tiny ~1% micro-cushion.
+ */
+private fun computeHyperOsCardFrame(
+    rawP: Float,
+    isClosing: Boolean,
+    startRect: Rect,
+    screenW: Float,
+    screenH: Float,
+    densityPx: Float,
+): HyperOsCardFrame {
+    val clampedP = rawP.coerceIn(0f, 1f)
+    // Gentle micro-cushion settle when spring crosses 0 (max 1.2% compression, ZERO fussy bounce!)
+    val settleScale = if (rawP < 0f) {
+        (1f + rawP * 0.35f).coerceIn(0.985f, 1f)
+    } else {
+        1f
+    }
+
+    val startW = startRect.width.coerceAtLeast(48f)
+    val startH = startRect.height.coerceAtLeast(64f)
+
+    val wFrac: Float
+    val hFrac: Float
+    val posFrac: Float
+    val cornerDp: Float
+
+    if (isClosing) {
+        val c = 1f - clampedP // 0f at full screen -> 1f at settled cover
+        wFrac = 1f - HyperOsMotion.HyperOsCloseWidth.transform(c)
+        hFrac = 1f - HyperOsMotion.HyperOsCloseHeight.transform(c)
+        posFrac = 1f - HyperOsMotion.HyperOsClosePos.transform(c)
+        // Frame 217..226: jumps immediately to generous ~32dp rounded card, tapers smoothly to 13dp cover!
+        val flightBoost = sin(c.toDouble() * PI).toFloat() * 22f
+        cornerDp = lerp(0f, 13f, c) + flightBoost
+    } else {
+        wFrac = HyperOsMotion.HyperOsLaunchWidth.transform(clampedP)
+        hFrac = HyperOsMotion.HyperOsLaunchHeight.transform(clampedP)
+        posFrac = HyperOsMotion.HyperOsLaunchPos.transform(clampedP)
+        // Frame 165..171: swells up to ~30dp HyperOS squircle mid-flight, resolves cleanly to 0dp full-screen
+        val flightBoost = sin(clampedP.toDouble() * PI).toFloat() * 18f
+        cornerDp = lerp(13f, 0f, clampedP) + flightBoost
+    }
+
+    val curW = lerp(startW, screenW, wFrac) * settleScale
+    val curH = lerp(startH, screenH, hFrac) * settleScale
+    val curCx = lerp(startRect.center.x, screenW / 2f, posFrac)
+    val curCy = lerp(startRect.center.y, screenH / 2f, posFrac)
+
+    return HyperOsCardFrame(
+        left = curCx - curW / 2f,
+        top = curCy - curH / 2f,
+        width = curW,
+        height = curH,
+        cornerPx = (cornerDp * densityPx).coerceAtLeast(0f),
+    )
 }
 
 /**

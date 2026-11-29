@@ -206,8 +206,18 @@ object HyperOsMotion {
     val MorphArcX = CubicBezierEasing(0.30f, 0.06f, 0.28f, 1.0f)
     val MorphArcY = CubicBezierEasing(0.22f, 0.30f, 0.26f, 1.0f)
 
-    // HyperOS app launch nonlinear curve
-    val AppLaunchPosEasing = CubicBezierEasing(0.18f, 0.88f, 0.26f, 1.0f)
+    // HyperOS 3 frame-by-frame calibrated app open / close curves (decoupled pos, width, height!)
+    val HyperOsLaunchPos = CubicBezierEasing(0.14f, 0.90f, 0.22f, 1.0f)
+    val HyperOsLaunchWidth = CubicBezierEasing(0.18f, 0.86f, 0.24f, 1.0f)
+    val HyperOsLaunchHeight = CubicBezierEasing(0.22f, 0.82f, 0.26f, 1.0f)
+
+    // On close, height contracts faster early on (floating card feel), then decelerates smoothly into slot
+    val HyperOsClosePos = CubicBezierEasing(0.20f, 0.86f, 0.25f, 1.0f)
+    val HyperOsCloseWidth = CubicBezierEasing(0.22f, 0.84f, 0.28f, 1.0f)
+    val HyperOsCloseHeight = CubicBezierEasing(0.14f, 0.90f, 0.22f, 1.0f)
+
+    // Kept for compatibility
+    val AppLaunchPosEasing = HyperOsLaunchPos
 
     fun <T> softSpring() = spring<T>(
         dampingRatio = 0.84f,
@@ -1085,71 +1095,69 @@ fun MiuixMorphingTopBar(
             )
         }
 
-        BoxWithConstraints(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .height(currentBodyHeight),
         ) {
-            val barWidthPx = with(density) { maxWidth.toPx() }
-            val compactHeightPx = with(density) { compactBarHeight.toPx() }
-            val startX = with(density) { 16.dp.toPx() }
-            val startY = with(density) { 44.dp.toPx() }
-
-            var titleWidthPx by remember { mutableIntStateOf(0) }
-            var titleHeightPx by remember { mutableIntStateOf(0) }
-
-            val tX = HyperOsMotion.MorphArcX.transform(progress)
-            val tY = HyperOsMotion.MorphArcY.transform(progress)
-            val targetScale = 0.65f
-            val scale = lerp(1.0f, targetScale, progress)
-            val scaledW = titleWidthPx * scale
-            val scaledH = titleHeightPx * scale
-            val centeredX = ((barWidthPx - scaledW) / 2f).coerceAtLeast(startX)
-            val centeredY = ((compactHeightPx - scaledH) / 2f).coerceAtLeast(0f)
-
-            val tx = lerp(startX, centeredX, tX)
-            val ty = lerp(startY, centeredY, tY)
-
-            Text(
-                text = title,
-                fontSize = 28.sp,
-                fontWeight = FontWeight.Bold,
-                color = MiuixTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .onSizeChanged {
-                        if (titleWidthPx == 0 || it.width != titleWidthPx) {
-                            titleWidthPx = it.width
-                            titleHeightPx = it.height
-                        }
-                    }
-                    .graphicsLayer {
-                        transformOrigin = TransformOrigin(0f, 0f)
-                        translationX = tx
-                        translationY = ty
-                        scaleX = scale
-                        scaleY = scale
-                    },
-            )
-
-            if (subtitle.isNotBlank()) {
-                val subAlpha = (1f - progress * 2.4f).coerceIn(0f, 1f)
-                if (subAlpha > 0.01f) {
-                    val subY = with(density) { 80.dp.toPx() } - with(density) { (progress * 12f).dp.toPx() }
+            // Authentic Miuix original dual parallel crossfade:
+            // 1) Compact centered title fades IN smoothly as top bar collapses
+            val smallTitleAlpha = ((progress - 0.42f) / 0.58f).coerceIn(0f, 1f)
+            if (smallTitleAlpha > 0.01f) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(compactBarHeight)
+                        .padding(horizontal = 96.dp),
+                ) {
                     Text(
-                        text = subtitle,
-                        fontSize = 12.sp,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        text = title,
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.graphicsLayer {
-                            translationX = startX
-                            translationY = subY
-                            alpha = subAlpha
+                            alpha = smallTitleAlpha
                         },
                     )
+                }
+            }
+
+            // 2) Expanded large left-aligned title + subtitle fade OUT in parallel as content scrolls up
+            val largeTitleAlpha = (1f - progress * 1.48f).coerceIn(0f, 1f)
+            if (largeTitleAlpha > 0.01f) {
+                val expandedShiftPx = with(density) { (progress * 18f).dp.toPx() }
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(start = 16.dp, end = 16.dp, top = 44.dp)
+                        .graphicsLayer {
+                            translationY = -expandedShiftPx
+                            alpha = largeTitleAlpha
+                        },
+                ) {
+                    Text(
+                        text = title,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MiuixTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (subtitle.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = subtitle,
+                            fontSize = 12.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
 

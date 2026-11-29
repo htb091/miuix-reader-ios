@@ -201,7 +201,8 @@ fun SettingsScreen(
     isWebDavSyncing: Boolean,
     onUpdateSettings: (ReaderSettings) -> Unit,
     onSyncAllWebDav: () -> Unit,
-    onAndroidBackupRestored: (BackupRestorePayload) -> String,
+    onAndroidBackupRestored: (BackupRestorePayload, Boolean) -> String,
+    onNavigateToBookshelf: () -> Unit,
     onRemoteBookDownloaded: (ImportedBookFile) -> Unit,
     onRescanSandbox: () -> Unit,
     modifier: Modifier = Modifier,
@@ -444,14 +445,14 @@ fun SettingsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Miuix Reader · iOS 16 (v0.8.0 安卓备份恢复版)",
+                        text = "Miuix Reader · iOS 16 (v0.9.0 书架备份恢复与动效精修版)",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MiuixTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "支持直接解析安卓 Legado 云端 backup*.zip 备份、书名/作者智能提取与模糊进度匹配，并与安卓端 bookProgress 完美双向互通。",
+                        text = "支持将安卓 Legado backup*.zip 书架直接恢复至本地书架并自动绑定进度、原版 Miuix 顶栏并行渐入渐出，以及逐帧校准的 HyperOS 开关书动效。",
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )
@@ -661,6 +662,52 @@ fun SettingsScreen(
                 val payload = restoredPayload
                 if (payload != null) {
                     Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MiuixTheme.colorScheme.primary)
+                                .hyperOsPressScale(hapticOnTap = true) {
+                                    showBackupRestoreSheet = false
+                                    onNavigateToBookshelf()
+                                }
+                                .padding(vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = "前往书架查看",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onPrimary,
+                            )
+                        }
+                        if (payload.allBookshelfEntries.size > payload.localBookEntries.size) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .weight(1.25f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(MiuixTheme.colorScheme.surfaceContainer)
+                                    .hyperOsPressScale(hapticOnTap = true) {
+                                        backupStatus = onAndroidBackupRestored(payload, true)
+                                    }
+                                    .padding(vertical = 10.dp),
+                            ) {
+                                Text(
+                                    text = "同步全部 ${payload.allBookshelfEntries.size} 本",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
+                    }
+                    Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                         modifier = Modifier
@@ -749,7 +796,7 @@ fun SettingsScreen(
                                             restoringName = null
                                             res.fold(
                                                 onSuccess = { loaded ->
-                                                    val summary = onAndroidBackupRestored(loaded)
+                                                    val summary = onAndroidBackupRestored(loaded, false)
                                                     backupStatus = summary
                                                     restoredPayload = loaded
                                                 },

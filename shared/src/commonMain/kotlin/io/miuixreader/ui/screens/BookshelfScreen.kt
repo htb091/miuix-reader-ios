@@ -90,6 +90,7 @@ fun BookshelfScreen(
     statusMessage: String?,
     sharedBackdrop: LayerBackdrop?,
     hiddenBookId: String? = null,
+    onBookCoverRectChanged: (String, Rect) -> Unit = { _, _ -> },
     onToggleLayout: () -> Unit,
     onChangeSortMode: (Int) -> Unit,
     onImportBook: () -> Unit,
@@ -217,6 +218,7 @@ fun BookshelfScreen(
                                                 BookGridItem(
                                                     book = book,
                                                     isCoverHidden = book.id == hiddenBookId,
+                                                    onCoverRectChanged = { rect -> onBookCoverRectChanged(book.id, rect) },
                                                     onClick = { coverRect -> onOpenBook(book, coverRect) },
                                                     onLongClick = {
                                                         PlatformBridge.hapticMedium()
@@ -279,6 +281,7 @@ fun BookshelfScreen(
                                         BookListItem(
                                             book = book,
                                             isCoverHidden = book.id == hiddenBookId,
+                                            onCoverRectChanged = { rect -> onBookCoverRectChanged(book.id, rect) },
                                             onClick = { coverRect -> onOpenBook(book, coverRect) },
                                             onLongClick = {
                                                 PlatformBridge.hapticMedium()
@@ -463,6 +466,7 @@ private fun EmptyBookshelfCard(tab: Int) {
 private fun BookGridItem(
     book: LocalBook,
     isCoverHidden: Boolean,
+    onCoverRectChanged: (Rect) -> Unit,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
@@ -486,7 +490,11 @@ private fun BookGridItem(
                 .fillMaxWidth()
                 .aspectRatio(0.69f)
                 .onGloballyPositioned { coords ->
-                    coverBounds = coords.boundsInWindow()
+                    val rect = coords.boundsInWindow()
+                    if (rect.width > 1f && rect.height > 1f) {
+                        coverBounds = rect
+                        onCoverRectChanged(rect)
+                    }
                 }
                 .graphicsLayer {
                     alpha = if (isCoverHidden) 0f else 1f
@@ -543,11 +551,14 @@ private fun BookGridItem(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.24f))
+                    .background(
+                        if (book.isCloudPlaceholder) Color(0xFF0A84FF).copy(alpha = 0.78f)
+                        else Color.Black.copy(alpha = 0.24f),
+                    )
                     .padding(horizontal = 5.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = book.format.badge,
+                    text = if (book.isCloudPlaceholder) "云端" else book.format.badge,
                     fontSize = 9.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
@@ -638,6 +649,7 @@ private fun BookGridItem(
 private fun BookListItem(
     book: LocalBook,
     isCoverHidden: Boolean,
+    onCoverRectChanged: (Rect) -> Unit,
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -666,7 +678,11 @@ private fun BookListItem(
                 modifier = Modifier
                     .size(width = 48.dp, height = 68.dp)
                     .onGloballyPositioned { coords ->
-                        thumbBounds = coords.boundsInWindow()
+                        val rect = coords.boundsInWindow()
+                        if (rect.width > 1f && rect.height > 1f) {
+                            thumbBounds = rect
+                            onCoverRectChanged(rect)
+                        }
                     }
                     .graphicsLayer {
                         alpha = if (isCoverHidden) 0f else 1f
@@ -676,7 +692,7 @@ private fun BookListItem(
                     .background(baseTint),
             ) {
                 Text(
-                    text = book.format.badge,
+                    text = if (book.isCloudPlaceholder) "云端" else book.format.badge,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
                     color = Color.White,

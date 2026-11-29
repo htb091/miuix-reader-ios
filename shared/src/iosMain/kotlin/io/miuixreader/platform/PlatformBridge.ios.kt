@@ -228,18 +228,19 @@ actual object PlatformBridge {
         }
 
         val task = NSURLSession.sharedSession.dataTaskWithRequest(request) { data, response, error ->
-            if (error != null) {
-                onResult(
-                    WebDavHttpResponse(
-                        statusCode = -1,
-                        errorMessage = error.localizedDescription,
-                    ),
+            val result = if (error != null) {
+                WebDavHttpResponse(
+                    statusCode = -1,
+                    errorMessage = error.localizedDescription,
                 )
-                return@dataTaskWithRequest
+            } else {
+                val code = (response as? NSHTTPURLResponse)?.statusCode?.toInt() ?: -1
+                val bytes = data?.let { nsDataToByteArray(it) }
+                WebDavHttpResponse(statusCode = code, body = bytes)
             }
-            val code = (response as? NSHTTPURLResponse)?.statusCode?.toInt() ?: -1
-            val bytes = data?.let { nsDataToByteArray(it) }
-            onResult(WebDavHttpResponse(statusCode = code, body = bytes))
+            dispatch_async(dispatch_get_main_queue()) {
+                onResult(result)
+            }
         }
         task.resume()
     }

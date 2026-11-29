@@ -131,6 +131,7 @@ data class LocalBook(
     val isPinned: Boolean = false,
     val isFavorite: Boolean = false,
     val syncedFromWebDav: Boolean = false,
+    val isCloudPlaceholder: Boolean = false,
 ) {
     val progressPercent: Float
         get() = if (totalChapters <= 1) {
