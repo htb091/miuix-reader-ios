@@ -64,6 +64,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
 import io.miuixreader.engine.reader.BookContentCache
+import io.miuixreader.engine.sync.BackupRestorePayload
+import io.miuixreader.engine.sync.BookFilenameParser
 import io.miuixreader.engine.sync.SingleSyncResult
 import io.miuixreader.engine.sync.WebDavSyncEngine
 import io.miuixreader.engine.sync.toWebDavConfig
@@ -211,13 +213,20 @@ fun MiuixReaderApp() {
 
     val appScope = rememberCoroutineScope()
 
-    fun applyRemoteProgress(bookId: String, remote: LegadoBookProgress) {
+    fun applyRemoteProgress(
+        bookId: String,
+        remote: LegadoBookProgress,
+        matchedName: String? = null,
+        matchedAuthor: String? = null,
+    ) {
         val nextMap = progressMap + (bookId to remote)
         progressMap = nextMap
         savePersistedProgressMap(nextMap)
         books = books.map { item ->
             if (item.id == bookId) {
                 item.copy(
+                    name = matchedName?.takeIf { it.isNotBlank() } ?: item.name,
+                    author = matchedAuthor?.takeIf { it.isNotBlank() } ?: item.author,
                     durChapterIndex = remote.durChapterIndex,
                     durChapterPos = remote.durChapterPos,
                     durChapterTitle = remote.durChapterTitle ?: item.durChapterTitle,
@@ -230,6 +239,72 @@ fun MiuixReaderApp() {
         }
     }
 
+    fun applyAndroidBackup(payload: BackupRestorePayload): String {
+        val readTimeByTitle = payload.readRecords
+            .groupBy { BookFilenameParser.normalizedTitleKey(it.bookName) }
+            .mapValues { (_, list) -> list.sumOf { it.readTime } }
+
+        val updatedProgress = progressMap.toMutableMap()
+        var matchedBooksCount = 0
+
+        val nextBooks = books.map { local ->
+            if (local.sampleContent != null) return@map local
+            val localKey = BookFilenameParser.normalizedTitleKey(local.name)
+            // Prefer loc_book entries first, then fall back to any matching title on Android shelf
+            val match = payload.localBookEntries.firstOrNull {
+                BookFilenameParser.normalizedTitleKey(it.name) == localKey
+            } ?: payload.allBookshelfEntries.firstOrNull {
+                val key = BookFilenameParser.normalizedTitleKey(it.name)
+                key.isNotEmpty() && (key == localKey || localKey.startsWith(key) || key.startsWith(localKey))
+            }
+            val syncedReadTime = readTimeByTitle[localKey] ?: local.readTimeMillis
+
+            if (match != null) {
+                matchedBooksCount++
+                val takeRemote = match.durChapterTime >= local.durChapterTime ||
+                    (local.durChapterIndex == 0 && match.durChapterIndex > 0)
+                val finalIdx = if (takeRemote) match.durChapterIndex else local.durChapterIndex
+                val finalPos = if (takeRemote) match.durChapterPos else local.durChapterPos
+                val finalTitle = if (takeRemote) (match.durChapterTitle ?: local.durChapterTitle) else local.durChapterTitle
+                val finalTime = maxOf(match.durChapterTime, local.durChapterTime)
+                val finalName = match.name.ifBlank { local.name }
+                val finalAuthor = match.author.ifBlank { local.author }
+
+                updatedProgress[local.id] = LegadoBookProgress(
+                    name = finalName,
+                    author = finalAuthor,
+                    durChapterIndex = finalIdx,
+                    durChapterPos = finalPos,
+                    durChapterTime = finalTime,
+                    durChapterTitle = finalTitle.ifBlank { null },
+                )
+                local.copy(
+                    name = finalName,
+                    author = finalAuthor,
+                    durChapterIndex = finalIdx,
+                    durChapterPos = finalPos,
+                    durChapterTitle = finalTitle,
+                    durChapterTime = finalTime,
+                    readTimeMillis = maxOf(local.readTimeMillis, syncedReadTime),
+                    syncedFromWebDav = true,
+                )
+            } else if (syncedReadTime > local.readTimeMillis) {
+                local.copy(readTimeMillis = syncedReadTime)
+            } else {
+                local
+            }
+        }
+
+        progressMap = updatedProgress
+        savePersistedProgressMap(updatedProgress)
+        books = nextBooks
+        val totalMin = (payload.readRecords.sumOf { it.readTime } / 60_000L).coerceAtLeast(0L)
+        val msg = "已恢复 ${payload.backupFileName}：安卓书架 ${payload.allBookshelfEntries.size} 本（本地书 ${payload.localBookEntries.size} 本，累计阅读 ${totalMin} 分钟），已匹配同步本机 $matchedBooksCount 本进度！"
+        webDavStatusSummary = msg
+        statusMessage = msg
+        return msg
+    }
+
     fun triggerSingleBookWebDavSync(book: LocalBook, silent: Boolean = false) {
         val cfg = settings.toWebDavConfig()
         if (!cfg.isConfigured) {
@@ -240,7 +315,7 @@ fun MiuixReaderApp() {
             if (!silent) statusMessage = "正在同步《${book.name}》进度…"
             when (val res = WebDavSyncEngine.syncBookProgress(cfg, book)) {
                 is SingleSyncResult.Pulled -> {
-                    applyRemoteProgress(book.id, res.progress)
+                    applyRemoteProgress(book.id, res.progress, res.matchedName, res.matchedAuthor)
                     if (!silent) statusMessage = "已拉取云端最新进度：${res.progress.durChapterTitle ?: "第 ${res.progress.durChapterIndex + 1} 章"}"
                 }
 
@@ -357,7 +432,7 @@ fun MiuixReaderApp() {
         val additions = files
             .filter { it.filePath !in existingPaths }
             .mapIndexed { idx, file ->
-                val cleanTitle = file.fileName.substringBeforeLast('.')
+                val parsed = BookFilenameParser.parseFromFileName(file.fileName)
                 val id = "local-${file.fileName}"
                 if (id in deletedIds) {
                     deletedIds = deletedIds - id
@@ -365,8 +440,8 @@ fun MiuixReaderApp() {
                 }
                 val rawBook = LocalBook(
                     id = id,
-                    name = cleanTitle,
-                    author = "本地文件",
+                    name = parsed.title,
+                    author = parsed.author,
                     format = file.format,
                     filePath = file.filePath,
                     coverTintHex = CoverPalettePool[(books.size + idx) % CoverPalettePool.size],
@@ -553,11 +628,16 @@ fun MiuixReaderApp() {
                                                 return@SettingsScreen
                                             }
                                             isWebDavSyncing = true
-                                            webDavStatusSummary = "正在双向同步 ${books.size} 本书籍进度…"
+                                            webDavStatusSummary = "正在智能匹配并同步书籍进度…"
                                             appScope.launch {
                                                 val summary = WebDavSyncEngine.syncAllBooks(cfg, books)
-                                                summary.pulled.forEach { (bookId, prog) ->
-                                                    applyRemoteProgress(bookId, prog)
+                                                summary.pulled.forEach { (bookId, pulled) ->
+                                                    applyRemoteProgress(
+                                                        bookId = bookId,
+                                                        remote = pulled.progress,
+                                                        matchedName = pulled.matchedName,
+                                                        matchedAuthor = pulled.matchedAuthor,
+                                                    )
                                                 }
                                                 isWebDavSyncing = false
                                                 webDavStatusSummary = if (summary.errorMessage != null && summary.pulled.isEmpty() && summary.pushedCount == 0) {
@@ -566,6 +646,9 @@ fun MiuixReaderApp() {
                                                     "同步完成：拉取 ${summary.pulled.size} 本 · 上传 ${summary.pushedCount} 本 · 已最新 ${summary.upToDateCount} 本"
                                                 }
                                             }
+                                        },
+                                        onAndroidBackupRestored = { payload ->
+                                            applyAndroidBackup(payload)
                                         },
                                         onRemoteBookDownloaded = { imported ->
                                             mergeImportedFiles(listOf(imported))

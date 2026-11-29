@@ -9,10 +9,10 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 data class LegadoBook(
-    val bookUrl: String,
+    val bookUrl: String = "",
     val origin: String = ORIGIN_LOCAL_BOOK,
     val originName: String = "本地书籍",
-    val name: String,
+    val name: String = "",
     val author: String = "",
     val kind: String? = null,
     val coverUrl: String? = null,
@@ -94,7 +94,8 @@ data class LegadoTxtTocRule(
 @Serializable
 data class LegadoReadRecord(
     val deviceId: String = "ios-se3",
-    val bookName: String,
+    val bookName: String = "",
+    val bookAuthor: String = "",
     val readTime: Long = 0L,
     val lastRead: Long = 0L,
 )

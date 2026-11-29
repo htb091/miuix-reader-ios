@@ -1,6 +1,8 @@
 package io.miuixreader.engine.sync
 
+import io.miuixreader.model.LegadoBook
 import io.miuixreader.model.LegadoBookProgress
+import io.miuixreader.model.LegadoReadRecord
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.ImportedBookFile
 import io.miuixreader.platform.PlatformBridge
@@ -20,9 +22,12 @@ data class WebDavConfig(
     val isConfigured: Boolean
         get() = serverUrl.isNotBlank() && account.isNotBlank() && password.isNotBlank()
 
-    fun rootUrl(): String {
-        val base = serverUrl.trim().ifBlank { "https://dav.jianguoyun.com/dav/" }
+    fun baseServerUrl(): String =
+        serverUrl.trim().ifBlank { "https://dav.jianguoyun.com/dav/" }
             .let { if (it.endsWith("/")) it else "$it/" }
+
+    fun rootUrl(): String {
+        val base = baseServerUrl()
         val cleanDir = subDir.trim().trim('/')
         return if (cleanDir.isEmpty()) base else "$base${encodePathSegment(cleanDir)}/"
     }
@@ -41,14 +46,19 @@ fun ReaderSettings.toWebDavConfig(): WebDavConfig = WebDavConfig(
 )
 
 sealed interface SingleSyncResult {
-    data class Pulled(val progress: LegadoBookProgress) : SingleSyncResult
+    data class Pulled(
+        val progress: LegadoBookProgress,
+        val matchedName: String? = null,
+        val matchedAuthor: String? = null,
+    ) : SingleSyncResult
+
     data class Pushed(val progress: LegadoBookProgress) : SingleSyncResult
     data object UpToDate : SingleSyncResult
     data class Error(val message: String) : SingleSyncResult
 }
 
 data class BatchSyncResult(
-    val pulled: Map<String, LegadoBookProgress>,
+    val pulled: Map<String, SingleSyncResult.Pulled>,
     val pushedCount: Int,
     val upToDateCount: Int,
     val failedCount: Int,
@@ -60,17 +70,33 @@ data class RemoteWebDavBook(
     val downloadUrl: String,
 )
 
+data class RemoteBackupZip(
+    val fileName: String,
+    val downloadUrl: String,
+)
+
+data class BackupRestorePayload(
+    val backupFileName: String,
+    val allBookshelfEntries: List<LegadoBook>,
+    val localBookEntries: List<LegadoBook>,
+    val readRecords: List<LegadoReadRecord>,
+)
+
 /**
- * Native iOS WebDAV Sync Engine compatible with HapeLee/legado-with-MD3:
- * - Syncs ONLY `<subDir>/bookProgress/<name>_<author>.json` (timestamp-based bidirectional merge)
- *   and optional local book files in `<subDir>/books/`.
- * - Strictly NEVER modifies Android `bookshelf.json` or `bookSource.json`.
+ * Native iOS WebDAV Sync Engine 100% compatible with HapeLee/legado-with-MD3:
+ * - Lists & restores Android `backupYYYY-MM-DD.zip` (bookshelf.json + readRecord.json) read-only.
+ * - Smart-matches `bookProgress/<name>_<author>.json` across both exact & normalized titles
+ *   (so iOS files like "这只妖怪不太冷 作者：金色茉莉花.txt" sync directly with Android's
+ *   `这只妖怪不太冷_金色茉莉花.json` instead of creating duplicate `_本地文件.json` files!).
+ * - Supports uploading/downloading raw book files in `<subDir>/books/`.
+ * - Strictly NEVER overwrites Android `backup*.zip`, `bookshelf.json`, or `bookSource.json`.
  */
 object WebDavSyncEngine {
 
     private val syncJson = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
+        isLenient = true
     }
 
     private suspend fun request(
@@ -101,10 +127,9 @@ object WebDavSyncEngine {
         if (!config.isConfigured) {
             return Result.failure(IllegalStateException("请先填写 WebDAV 服务器、账号与应用密码"))
         }
-        val baseUrl = config.serverUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
         val check = request(
             method = "PROPFIND",
-            url = baseUrl,
+            url = config.baseServerUrl(),
             config = config,
             extraHeaders = mapOf("Depth" to "0"),
         )
@@ -118,47 +143,98 @@ object WebDavSyncEngine {
             return Result.failure(IllegalStateException("WebDAV 服务响应异常 (HTTP ${check.statusCode})"))
         }
 
-        // Create root sub-directory and standard Legado folders (405/409/201/200 all mean OK)
         ensureDir(config.rootUrl(), config)
         ensureDir(config.bookProgressDirUrl(), config)
         ensureDir(config.booksDirUrl(), config)
 
-        return Result.success("连接成功，已就绪：${config.rootUrl()}")
+        val backups = listBackupZips(config).getOrDefault(emptyList())
+        val progressFiles = listProgressFileNames(config.bookProgressDirUrl(), config)
+        return Result.success(
+            "连接成功！发现 ${backups.size} 份安卓备份、${progressFiles.size} 条云端进度 (${config.rootUrl()})",
+        )
     }
 
     private suspend fun ensureDir(dirUrl: String, config: WebDavConfig) {
         val resp = request(method = "MKCOL", url = dirUrl, config = config)
-        // 201 Created, 405 Method Not Allowed (already exists), 409 Conflict (already exists/parent)
         if (resp.statusCode == 409) {
-            // Try creating parent first if nested
             request(method = "MKCOL", url = config.rootUrl(), config = config)
             request(method = "MKCOL", url = dirUrl, config = config)
         }
     }
 
-    /**
-     * Exact Legado `AppWebDav.getProgressFileName` sanitization:
-     * replaces reserved path characters in `<name>_<author>` and appends `.json`.
-     */
     fun progressFileName(name: String, author: String): String {
-        val raw = "${name}_${author}"
+        val cleanAuthor = if (author == "本地文件") "" else author
+        val raw = "${name}_${cleanAuthor}"
         val sanitized = raw.replace(Regex("""[\\/:*?"<>|#%&]"""), "_")
         return "$sanitized.json"
     }
 
-    private fun progressFileUrl(config: WebDavConfig, name: String, author: String): String {
-        val fileName = progressFileName(name, author)
-        return config.bookProgressDirUrl() + encodePathSegment(fileName)
+    private suspend fun listProgressFileNames(dirUrl: String, config: WebDavConfig): List<String> {
+        val resp = request(
+            method = "PROPFIND",
+            url = dirUrl,
+            config = config,
+            extraHeaders = mapOf("Depth" to "1"),
+        )
+        if (resp.statusCode !in 200..299) return emptyList()
+        val xml = resp.body?.decodeToString().orEmpty()
+        return extractHrefNames(xml).filter { it.endsWith(".json", ignoreCase = true) }
     }
 
     /**
-     * Bidirectional timestamp-based single-book progress sync aligned with HapeLee/legado-with-MD3.
+     * Finds the best-matching cloud `bookProgress/*.json` filename for a local book:
+     * 1. Exact `<name>_<author>.json`
+     * 2. Normalized title match against Android's `<cloudName>_<cloudAuthor>.json`
      */
-    suspend fun syncBookProgress(config: WebDavConfig, book: LocalBook): SingleSyncResult {
+    private fun findBestRemoteProgressFile(
+        book: LocalBook,
+        remoteFiles: List<String>,
+    ): String? {
+        val exact = progressFileName(book.name, book.author)
+        remoteFiles.firstOrNull { it == exact }?.let { return it }
+
+        val bookTitleKey = BookFilenameParser.normalizedTitleKey(book.name)
+        if (bookTitleKey.isEmpty()) return null
+
+        // Prefer non-"本地文件" cloud entries with the same normalized title & non-empty author
+        val candidates = remoteFiles.filter { fileName ->
+            val stem = fileName.removeSuffix(".json")
+            val cloudTitle = stem.substringBeforeLast('_', stem)
+            val cloudAuthor = stem.substringAfterLast('_', "")
+            if (cloudAuthor == "本地文件") return@filter false
+            val cloudKey = BookFilenameParser.normalizedTitleKey(cloudTitle)
+            cloudKey.isNotEmpty() && (cloudKey == bookTitleKey || bookTitleKey.startsWith(cloudKey) || cloudKey.startsWith(bookTitleKey))
+        }
+        if (candidates.isEmpty()) return null
+        // Prefer exact normalized match with real author
+        return candidates.maxByOrNull { fileName ->
+            val stem = fileName.removeSuffix(".json")
+            val cloudTitle = stem.substringBeforeLast('_', stem)
+            val cloudAuthor = stem.substringAfterLast('_', "")
+            var score = 0
+            if (BookFilenameParser.normalizedTitleKey(cloudTitle) == bookTitleKey) score += 10
+            if (cloudAuthor.isNotBlank()) score += 5
+            if (book.author.isNotBlank() && book.author != "本地文件" && cloudAuthor.equals(book.author, ignoreCase = true)) score += 20
+            score
+        }
+    }
+
+    /**
+     * Bidirectional timestamp-based single-book progress sync with smart Android filename matching.
+     */
+    suspend fun syncBookProgress(
+        config: WebDavConfig,
+        book: LocalBook,
+        cachedRemoteFiles: List<String>? = null,
+    ): SingleSyncResult {
         if (!config.isConfigured) {
             return SingleSyncResult.Error("尚未配置 WebDAV 账号密码，请前往「设置」配置")
         }
-        val url = progressFileUrl(config, book.name, book.author)
+        val remoteFiles = cachedRemoteFiles ?: listProgressFileNames(config.bookProgressDirUrl(), config)
+        val matchedFile = findBestRemoteProgressFile(book, remoteFiles)
+        val targetFileName = matchedFile ?: progressFileName(book.name, book.author)
+        val url = config.bookProgressDirUrl() + encodePathSegment(targetFileName)
+
         val getResp = request(method = "GET", url = url, config = config)
         if (getResp.errorMessage != null) {
             return SingleSyncResult.Error("同步失败：${getResp.errorMessage}")
@@ -178,7 +254,11 @@ object WebDavSyncEngine {
             null
         }
 
-        val localProgress = book.toLegadoProgress()
+        val cleanLocalAuthor = if (book.author == "本地文件") "" else book.author
+        val localProgress = book.toLegadoProgress().copy(
+            name = remoteProgress?.name?.takeIf { it.isNotBlank() } ?: book.name,
+            author = remoteProgress?.author?.takeIf { it.isNotBlank() } ?: cleanLocalAuthor,
+        )
 
         if (remoteProgress != null) {
             val remoteIsNewer = when {
@@ -195,11 +275,14 @@ object WebDavSyncEngine {
                 return SingleSyncResult.UpToDate
             }
             if (remoteIsNewer) {
-                return SingleSyncResult.Pulled(remoteProgress)
+                return SingleSyncResult.Pulled(
+                    progress = remoteProgress,
+                    matchedName = remoteProgress.name.takeIf { it.isNotBlank() },
+                    matchedAuthor = remoteProgress.author.takeIf { it.isNotBlank() },
+                )
             }
         }
 
-        // Local is newer (or remote doesn't exist yet): ensure dir & PUT JSON
         if (getResp.statusCode == 404) {
             ensureDir(config.rootUrl(), config)
             ensureDir(config.bookProgressDirUrl(), config)
@@ -219,9 +302,6 @@ object WebDavSyncEngine {
         }
     }
 
-    /**
-     * Syncs all books on the bookshelf bidirectionally against `<subDir>/bookProgress/`.
-     */
     suspend fun syncAllBooks(config: WebDavConfig, books: List<LocalBook>): BatchSyncResult {
         if (!config.isConfigured) {
             return BatchSyncResult(emptyMap(), 0, 0, 0, "尚未配置 WebDAV")
@@ -231,15 +311,20 @@ object WebDavSyncEngine {
             return BatchSyncResult(emptyMap(), 0, 0, books.size, prep.exceptionOrNull()?.message)
         }
 
-        val pulled = mutableMapOf<String, LegadoBookProgress>()
+        // Single PROPFIND for all cloud progress files so matching is fast & fuzzy-capable!
+        val remoteFiles = listProgressFileNames(config.bookProgressDirUrl(), config)
+
+        val pulled = mutableMapOf<String, SingleSyncResult.Pulled>()
         var pushed = 0
         var upToDate = 0
         var failed = 0
         var firstError: String? = null
 
         for (book in books) {
-            when (val res = syncBookProgress(config, book)) {
-                is SingleSyncResult.Pulled -> pulled[book.id] = res.progress
+            // Skip built-in sample guide books during batch sync so we don't pollute Android WebDAV!
+            if (book.sampleContent != null) continue
+            when (val res = syncBookProgress(config, book, cachedRemoteFiles = remoteFiles)) {
+                is SingleSyncResult.Pulled -> pulled[book.id] = res
                 is SingleSyncResult.Pushed -> pushed++
                 SingleSyncResult.UpToDate -> upToDate++
                 is SingleSyncResult.Error -> {
@@ -258,6 +343,88 @@ object WebDavSyncEngine {
     }
 
     /**
+     * Lists Android Legado `backupYYYY-MM-DD.zip` archives in `<subDir>/` (sorted newest first).
+     */
+    suspend fun listBackupZips(config: WebDavConfig): Result<List<RemoteBackupZip>> {
+        if (!config.isConfigured) {
+            return Result.failure(IllegalStateException("尚未配置 WebDAV 账号密码"))
+        }
+        val resp = request(
+            method = "PROPFIND",
+            url = config.rootUrl(),
+            config = config,
+            extraHeaders = mapOf("Depth" to "1"),
+        )
+        if (resp.errorMessage != null) {
+            return Result.failure(IllegalStateException("读取云端目录失败：${resp.errorMessage}"))
+        }
+        if (resp.statusCode == 401 || resp.statusCode == 403) {
+            return Result.failure(IllegalStateException("WebDAV 认证失败 (HTTP ${resp.statusCode})"))
+        }
+        if (resp.statusCode !in 200..299) {
+            return Result.failure(IllegalStateException("无法读取备份目录 (HTTP ${resp.statusCode})"))
+        }
+        val xml = resp.body?.decodeToString().orEmpty()
+        val zips = extractHrefNames(xml)
+            .filter { it.startsWith("backup", ignoreCase = true) && it.endsWith(".zip", ignoreCase = true) }
+            .distinct()
+            .sortedDescending()
+            .map { name ->
+                RemoteBackupZip(
+                    fileName = name,
+                    downloadUrl = config.rootUrl() + encodePathSegment(name),
+                )
+            }
+        return Result.success(zips)
+    }
+
+    /**
+     * Downloads and selectively extracts `bookshelf.json` & `readRecord.json` from an Android
+     * Legado `backup*.zip` archive (read-only — never writes back to or alters Android backups).
+     */
+    suspend fun restoreFromBackupZip(
+        config: WebDavConfig,
+        backup: RemoteBackupZip,
+    ): Result<BackupRestorePayload> {
+        val resp = request(method = "GET", url = backup.downloadUrl, config = config)
+        if (resp.errorMessage != null) {
+            return Result.failure(IllegalStateException("下载备份失败：${resp.errorMessage}"))
+        }
+        if (resp.statusCode !in 200..299 || resp.body == null) {
+            return Result.failure(IllegalStateException("下载备份失败 (HTTP ${resp.statusCode})"))
+        }
+        val extracted = runCatching {
+            MiniZipReader.extractEntries(resp.body, setOf("bookshelf.json", "readRecord.json"))
+        }.getOrElse { err ->
+            return Result.failure(IllegalStateException("解压备份失败：${err.message}"))
+        }
+
+        val bookshelfBytes = extracted["bookshelf.json"]
+        val readRecordBytes = extracted["readRecord.json"]
+
+        val allBooks: List<LegadoBook> = bookshelfBytes?.let { bytes ->
+            runCatching { syncJson.decodeFromString<List<LegadoBook>>(bytes.decodeToString()) }
+                .getOrDefault(emptyList())
+        }.orEmpty()
+
+        val localBooks = allBooks.filter { it.origin == LegadoBook.ORIGIN_LOCAL_BOOK }
+
+        val readRecords: List<LegadoReadRecord> = readRecordBytes?.let { bytes ->
+            runCatching { syncJson.decodeFromString<List<LegadoReadRecord>>(bytes.decodeToString()) }
+                .getOrDefault(emptyList())
+        }.orEmpty()
+
+        return Result.success(
+            BackupRestorePayload(
+                backupFileName = backup.fileName,
+                allBookshelfEntries = allBooks,
+                localBookEntries = localBooks,
+                readRecords = readRecords,
+            ),
+        )
+    }
+
+    /**
      * Lists TXT / EPUB / PDF book files available in Legado's `<subDir>/books/` WebDAV folder.
      */
     suspend fun listRemoteBooks(config: WebDavConfig): Result<List<RemoteWebDavBook>> {
@@ -267,15 +434,10 @@ object WebDavSyncEngine {
         ensureDir(config.rootUrl(), config)
         ensureDir(config.booksDirUrl(), config)
 
-        val propfindBody = """<?xml version="1.0" encoding="utf-8"?>
-<d:propfind xmlns:d="DAV:"><d:prop><d:displayname/></d:prop></d:propfind>""".encodeToByteArray()
-
         val resp = request(
             method = "PROPFIND",
             url = config.booksDirUrl(),
             config = config,
-            body = propfindBody,
-            contentType = "application/xml; charset=utf-8",
             extraHeaders = mapOf("Depth" to "1"),
         )
         if (resp.errorMessage != null) {
@@ -285,33 +447,22 @@ object WebDavSyncEngine {
             return Result.failure(IllegalStateException("无法读取云端 books 目录 (HTTP ${resp.statusCode})"))
         }
         val xml = resp.body?.decodeToString().orEmpty()
-        val hrefRegex = Regex("""<(?:[a-zA-Z0-9_-]+:)?href[^>]*>([^<]+)</(?:[a-zA-Z0-9_-]+:)?href>""", RegexOption.IGNORE_CASE)
-        val found = mutableListOf<RemoteWebDavBook>()
-        val seen = mutableSetOf<String>()
-
-        for (match in hrefRegex.findAll(xml)) {
-            val rawHref = match.groupValues[1].trim()
-            if (rawHref.endsWith("/")) continue
-            val segment = rawHref.substringAfterLast('/')
-            val decodedName = decodePercentEncoded(segment)
-            val lower = decodedName.lowercase()
-            if (lower.endsWith(".txt") || lower.endsWith(".epub") || lower.endsWith(".pdf")) {
-                if (seen.add(decodedName)) {
-                    found.add(
-                        RemoteWebDavBook(
-                            fileName = decodedName,
-                            downloadUrl = config.booksDirUrl() + encodePathSegment(decodedName),
-                        ),
-                    )
-                }
+        val found = extractHrefNames(xml)
+            .filter { name ->
+                val lower = name.lowercase()
+                lower.endsWith(".txt") || lower.endsWith(".epub") || lower.endsWith(".pdf")
             }
-        }
-        return Result.success(found.sortedBy { it.fileName.lowercase() })
+            .distinct()
+            .sortedBy { it.lowercase() }
+            .map { name ->
+                RemoteWebDavBook(
+                    fileName = name,
+                    downloadUrl = config.booksDirUrl() + encodePathSegment(name),
+                )
+            }
+        return Result.success(found)
     }
 
-    /**
-     * Downloads a book file from `<subDir>/books/` into local iOS `Documents/books/`.
-     */
     suspend fun downloadRemoteBook(config: WebDavConfig, remote: RemoteWebDavBook): Result<ImportedBookFile> {
         val resp = request(method = "GET", url = remote.downloadUrl, config = config)
         if (resp.errorMessage != null) {
@@ -325,9 +476,6 @@ object WebDavSyncEngine {
         return Result.success(saved)
     }
 
-    /**
-     * Uploads a local book file to Legado's `<subDir>/books/` folder.
-     */
     suspend fun uploadLocalBook(config: WebDavConfig, book: LocalBook): Result<String> {
         val path = book.filePath ?: return Result.failure(IllegalStateException("内置示例书无需上传"))
         val bytes = PlatformBridge.readLocalFileBytes(path)
@@ -348,6 +496,22 @@ object WebDavSyncEngine {
         } else {
             Result.failure(IllegalStateException("上传书籍失败 (HTTP ${resp.statusCode})"))
         }
+    }
+
+    private fun extractHrefNames(xml: String): List<String> {
+        val hrefRegex = Regex(
+            """<(?:[a-zA-Z0-9_-]+:)?href[^>]*>([^<]+)</(?:[a-zA-Z0-9_-]+:)?href>""",
+            RegexOption.IGNORE_CASE,
+        )
+        val out = mutableListOf<String>()
+        for (match in hrefRegex.findAll(xml)) {
+            val rawHref = match.groupValues[1].trim()
+            if (rawHref.endsWith("/")) continue
+            val segment = rawHref.substringAfterLast('/')
+            if (segment.isBlank()) continue
+            out.add(decodePercentEncoded(segment))
+        }
+        return out
     }
 }
 

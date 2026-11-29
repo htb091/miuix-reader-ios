@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.miuixreader.engine.reader.ReaderTapZoneMode
 import io.miuixreader.engine.reader.ReaderTransitionMode
+import io.miuixreader.engine.sync.BackupRestorePayload
+import io.miuixreader.engine.sync.RemoteBackupZip
 import io.miuixreader.engine.sync.RemoteWebDavBook
 import io.miuixreader.engine.sync.WebDavConfig
 import io.miuixreader.engine.sync.WebDavSyncEngine
@@ -199,6 +201,7 @@ fun SettingsScreen(
     isWebDavSyncing: Boolean,
     onUpdateSettings: (ReaderSettings) -> Unit,
     onSyncAllWebDav: () -> Unit,
+    onAndroidBackupRestored: (BackupRestorePayload) -> String,
     onRemoteBookDownloaded: (ImportedBookFile) -> Unit,
     onRescanSandbox: () -> Unit,
     modifier: Modifier = Modifier,
@@ -212,6 +215,7 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
 
     var showWebDavConfigSheet by remember { mutableStateOf(false) }
+    var showBackupRestoreSheet by remember { mutableStateOf(false) }
     var showCloudBooksSheet by remember { mutableStateOf(false) }
 
     val collapseFraction by remember {
@@ -384,8 +388,16 @@ fun SettingsScreen(
                         onClick = { showWebDavConfigSheet = true },
                     )
                     ArrowPreference(
+                        title = "从安卓 Legado 备份恢复（backup*.zip）",
+                        summary = "只读解压云端最新 backupYYYY-MM-DD.zip，同步本地书进度与阅读时长",
+                        onClick = {
+                            PlatformBridge.hapticLight()
+                            showBackupRestoreSheet = true
+                        },
+                    )
+                    ArrowPreference(
                         title = if (isWebDavSyncing) "正在同步全部书籍进度…" else "立即双向同步全部进度",
-                        summary = webDavStatusSummary ?: "读写 bookProgress/<书名>_<作者>.json，按时间戳自动合并",
+                        summary = webDavStatusSummary ?: "智能匹配 bookProgress/<书名>_<作者>.json，按时间戳自动合并",
                         onClick = {
                             if (!isWebDavSyncing) {
                                 PlatformBridge.hapticLight()
@@ -395,7 +407,7 @@ fun SettingsScreen(
                     )
                     ArrowPreference(
                         title = "浏览并拉取云端书库（books/）",
-                        summary = "从 Legado WebDAV 的 books/ 目录下载 TXT / EPUB / PDF 到本地",
+                        summary = "从 Legado WebDAV 的 books/ 目录下载 TXT / EPUB / PDF 原文件",
                         onClick = {
                             PlatformBridge.hapticLight()
                             showCloudBooksSheet = true
@@ -432,14 +444,14 @@ fun SettingsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Miuix Reader · iOS 16 (v0.7.0 WebDAV 互通版)",
+                        text = "Miuix Reader · iOS 16 (v0.8.0 安卓备份恢复版)",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MiuixTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "实装 iOS 原生 NSURLSession WebDAV 双向同步、书籍空闲预加载与延迟加载流畅开合动效、1/8× 降采样背景模糊优化，专为 iPhone SE 3 深度打磨。",
+                        text = "支持直接解析安卓 Legado 云端 backup*.zip 备份、书名/作者智能提取与模糊进度匹配，并与安卓端 bookProgress 完美双向互通。",
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )
@@ -598,6 +610,206 @@ fun SettingsScreen(
             }
         }
 
+        // Android Legado Backup Restore OverlayBottomSheet (`<subDir>/backupYYYY-MM-DD.zip`)
+        OverlayBottomSheet(
+            show = showBackupRestoreSheet,
+            title = "安卓 Legado 云端备份",
+            insideMargin = DpSize(16.dp, 0.dp),
+            defaultWindowInsetsPadding = false,
+            onDismissRequest = { showBackupRestoreSheet = false },
+        ) {
+            var loadingBackups by remember(showBackupRestoreSheet) { mutableStateOf(true) }
+            var backupZips by remember(showBackupRestoreSheet) { mutableStateOf<List<RemoteBackupZip>>(emptyList()) }
+            var backupStatus by remember(showBackupRestoreSheet) { mutableStateOf("正在扫描云端 backup*.zip 备份…") }
+            var restoringName by remember { mutableStateOf<String?>(null) }
+            var restoredPayload by remember(showBackupRestoreSheet) { mutableStateOf<BackupRestorePayload?>(null) }
+
+            LaunchedEffect(showBackupRestoreSheet) {
+                if (!showBackupRestoreSheet) return@LaunchedEffect
+                loadingBackups = true
+                restoredPayload = null
+                val res = WebDavSyncEngine.listBackupZips(settings.toWebDavConfig())
+                loadingBackups = false
+                res.fold(
+                    onSuccess = { list ->
+                        backupZips = list
+                        backupStatus = if (list.isEmpty()) {
+                            "未在 ${settings.toWebDavConfig().rootUrl()} 下发现 backup*.zip 备份文件（请确认子目录填写为 legado 且已在安卓端备份）"
+                        } else {
+                            "发现 ${list.size} 份安卓备份（最新：${list.first().fileName}），点击即可只读恢复本地书进度与阅读时长"
+                        }
+                    },
+                    onFailure = { err ->
+                        backupZips = emptyList()
+                        backupStatus = err.message ?: "扫描失败，请先检查 WebDAV 配置"
+                    },
+                )
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(if (isLandscape16x9) 0.80f else 0.68f),
+            ) {
+                Text(
+                    text = backupStatus,
+                    fontSize = 12.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    modifier = Modifier.padding(bottom = 10.dp),
+                )
+
+                val payload = restoredPayload
+                if (payload != null) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 8.dp),
+                    ) {
+                        Text(
+                            text = "备份内安卓本地书 (${payload.localBookEntries.size} 本) · 书架总计 ${payload.allBookshelfEntries.size} 本",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MiuixTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "返回列表",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MiuixTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .clickable { restoredPayload = null }
+                                .padding(start = 10.dp, top = 2.dp, bottom = 2.dp),
+                        )
+                    }
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = navBarBottomDp + 24.dp),
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                    ) {
+                        val displayEntries = payload.localBookEntries.ifEmpty { payload.allBookshelfEntries }
+                        items(displayEntries.size, key = { idx -> "${idx}_${displayEntries[idx].bookUrl}" }) { idx ->
+                            val entry = displayEntries[idx]
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 11.dp),
+                                ) {
+                                    Text(
+                                        text = entry.name.ifBlank { "未命名书籍" },
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MiuixTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    val subLine = buildString {
+                                        if (entry.author.isNotBlank()) append(entry.author)
+                                        val ch = entry.durChapterTitle?.takeIf { it.isNotBlank() }
+                                            ?: "第 ${entry.durChapterIndex + 1} 章"
+                                        if (isNotEmpty()) append(" · ")
+                                        append(ch)
+                                    }
+                                    Text(
+                                        text = subLine,
+                                        fontSize = 12.sp,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (!loadingBackups && backupZips.isNotEmpty()) {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = navBarBottomDp + 24.dp),
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                    ) {
+                        items(backupZips.size, key = { idx -> backupZips[idx].fileName }) { idx ->
+                            val zip = backupZips[idx]
+                            val isBusy = restoringName == zip.fileName
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .hyperOsPressScale(pressedScale = 0.98f, hapticOnTap = true) {
+                                        if (restoringName != null) return@hyperOsPressScale
+                                        restoringName = zip.fileName
+                                        backupStatus = "正在下载并解压 ${zip.fileName}…"
+                                        scope.launch {
+                                            val res = WebDavSyncEngine.restoreFromBackupZip(
+                                                settings.toWebDavConfig(),
+                                                zip,
+                                            )
+                                            restoringName = null
+                                            res.fold(
+                                                onSuccess = { loaded ->
+                                                    val summary = onAndroidBackupRestored(loaded)
+                                                    backupStatus = summary
+                                                    restoredPayload = loaded
+                                                },
+                                                onFailure = { err ->
+                                                    backupStatus = err.message ?: "恢复失败"
+                                                },
+                                            )
+                                        }
+                                    },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Text(
+                                            text = zip.fileName,
+                                            fontSize = 14.sp,
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (idx == 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.14f))
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            ) {
+                                                Text(
+                                                    text = "最新",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MiuixTheme.colorScheme.primary,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = if (isBusy) "解压中…" else "恢复",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MiuixTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(start = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Cloud Books Browser OverlayBottomSheet (`<subDir>/books/`)
         OverlayBottomSheet(
             show = showCloudBooksSheet,
@@ -620,7 +832,7 @@ fun SettingsScreen(
                     onSuccess = { list ->
                         remoteBooks = list
                         cloudStatus = if (list.isEmpty()) {
-                            "云端 books/ 目录暂无 TXT / EPUB / PDF 文件（可在书架长按书籍上传）"
+                            "云端 books/ 目录暂无 TXT / EPUB / PDF 原文件。提示：安卓 Legado 自动备份只上传 backup*.zip（不含原文件）；如需传输原文件，请在安卓端长按本地书上传至 WebDAV，或在上方「从安卓 Legado 备份恢复」同步进度。"
                         } else {
                             "共发现 ${list.size} 本云端书籍，点击下载到本地书架"
                         }
