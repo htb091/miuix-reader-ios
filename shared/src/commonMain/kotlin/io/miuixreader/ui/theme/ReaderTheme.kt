@@ -79,6 +79,7 @@ data class ReaderSettings(
     val transitionMode: ReaderTransitionMode = ReaderTransitionMode.PARALLAX,
     val parallaxFraction: Float = ReaderParallaxPolicy.defaultMovementFraction,
     val pageTurnDurationMs: Int = 280,
+    val bookAnimSpeedScale: Float = 1.0f, // 0.5x..2.0x 书籍打开/关闭动画速率调节
     val tapZoneMode: ReaderTapZoneMode = ReaderTapZoneMode.CLASSIC,
     val fontSizeSp: Float = 17.5f,
     val lineHeightMultiplier: Float = 1.65f,

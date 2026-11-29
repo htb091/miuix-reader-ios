@@ -260,8 +260,18 @@ object WebDavSyncEngine {
             author = remoteProgress?.author?.takeIf { it.isNotBlank() } ?: cleanLocalAuthor,
         )
 
+        val localIsUnread = book.durChapterIndex == 0 && book.durChapterPos == 0
+        val remoteHasProgress = remoteProgress != null && (
+            remoteProgress.durChapterIndex > 0 ||
+                remoteProgress.durChapterPos > 0 ||
+                !remoteProgress.durChapterTitle.isNullOrBlank()
+            )
+
         if (remoteProgress != null) {
+            // CRITICAL: Never let an unread local book (e.g. freshly imported EPUB/TXT) overwrite
+            // real Android cloud progress! Always pull remote progress when local is unread.
             val remoteIsNewer = when {
+                localIsUnread && remoteHasProgress -> true
                 remoteProgress.durChapterTime > localProgress.durChapterTime -> true
                 remoteProgress.durChapterTime < localProgress.durChapterTime -> false
                 remoteProgress.durChapterIndex != localProgress.durChapterIndex ->
@@ -269,7 +279,8 @@ object WebDavSyncEngine {
                 else -> remoteProgress.durChapterPos > localProgress.durChapterPos
             }
             val samePosition = remoteProgress.durChapterIndex == localProgress.durChapterIndex &&
-                remoteProgress.durChapterPos == localProgress.durChapterPos
+                remoteProgress.durChapterPos == localProgress.durChapterPos &&
+                (remoteProgress.durChapterTitle.isNullOrBlank() || remoteProgress.durChapterTitle == localProgress.durChapterTitle)
 
             if (samePosition && remoteProgress.durChapterTime >= localProgress.durChapterTime) {
                 return SingleSyncResult.UpToDate
@@ -281,6 +292,9 @@ object WebDavSyncEngine {
                     matchedAuthor = remoteProgress.author.takeIf { it.isNotBlank() },
                 )
             }
+        } else if (localIsUnread && book.durChapterTime == 0L) {
+            // Unread local book with no cloud entry yet: don't pollute WebDAV with empty 0-progress JSON!
+            return SingleSyncResult.UpToDate
         }
 
         if (getResp.statusCode == 404) {

@@ -92,6 +92,7 @@ import io.miuixreader.engine.reader.ReaderTapZoneMode
 import io.miuixreader.engine.reader.ReaderTransitionMode
 import io.miuixreader.engine.reader.ReaderTurnDirection
 import io.miuixreader.engine.reader.TextPaginator
+import io.miuixreader.engine.sync.ChapterTitleMatcher
 import io.miuixreader.engine.txt.LegadoTxtTocEngine
 import io.miuixreader.model.BookFormat
 import io.miuixreader.model.LocalBook
@@ -145,7 +146,7 @@ fun TxtReaderScreen(
     isLandscape16x9: Boolean,
     deferLoading: Boolean = false,
     onUpdateSettings: (ReaderSettings) -> Unit,
-    onProgressChanged: (chapterIndex: Int, charOffset: Int, chapterTitle: String, totalChapters: Int) -> Unit,
+    onProgressChanged: (chapterIndex: Int, charOffset: Int, chapterTitle: String, totalChapters: Int, userMoved: Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     var selectedRuleId by remember(book.id) { mutableStateOf(book.tocRuleId) }
@@ -171,18 +172,42 @@ fun TxtReaderScreen(
     }
 
     var currentChapterIdx by remember(book.id) {
-        mutableIntStateOf(book.durChapterIndex.coerceAtLeast(0))
+        mutableIntStateOf(
+            if (initialCached != null) {
+                ChapterTitleMatcher.resolveChapterIndex(
+                    chapters = initialCached.parseResult.chapters,
+                    fallbackIndex = book.durChapterIndex,
+                    targetTitle = book.durChapterTitle,
+                )
+            } else {
+                book.durChapterIndex.coerceAtLeast(0)
+            },
+        )
     }
     var currentPageInChapter by remember(book.id) { mutableIntStateOf(0) }
     var targetCharOffsetOnLoad by remember(book.id) { mutableStateOf<Int?>(book.durChapterPos) }
     var jumpToLastPageOnChapterChange by remember(book.id) { mutableStateOf(false) }
+    var initialAnchorResolved by remember(book.id, selectedRuleId) { mutableStateOf(initialCached != null) }
+    var lastAppliedRemoteSyncTime by remember(book.id) {
+        mutableStateOf(if (book.syncedFromWebDav) book.durChapterTime else 0L)
+    }
+    var initialEmittedPos by remember(book.id) { mutableStateOf<Pair<Int, Int>?>(null) }
 
     LaunchedEffect(book.id, book.filePath, selectedRuleId, deferLoading) {
         val hit = BookContentCache.get(book.id, selectedRuleId)
         if (hit != null) {
             fullText = hit.fullText
             parseResult = hit.parseResult
-            currentChapterIdx = currentChapterIdx.coerceIn(0, (hit.parseResult.chapters.size - 1).coerceAtLeast(0))
+            currentChapterIdx = if (!initialAnchorResolved) {
+                initialAnchorResolved = true
+                ChapterTitleMatcher.resolveChapterIndex(
+                    chapters = hit.parseResult.chapters,
+                    fallbackIndex = book.durChapterIndex,
+                    targetTitle = book.durChapterTitle,
+                )
+            } else {
+                currentChapterIdx.coerceIn(0, (hit.parseResult.chapters.size - 1).coerceAtLeast(0))
+            }
             isLoadingBook = false
             return@LaunchedEffect
         }
@@ -195,11 +220,35 @@ fun TxtReaderScreen(
         }
         fullText = loaded.fullText
         parseResult = loaded.parseResult
-        currentChapterIdx = currentChapterIdx.coerceIn(0, (loaded.parseResult.chapters.size - 1).coerceAtLeast(0))
+        initialAnchorResolved = true
+        currentChapterIdx = ChapterTitleMatcher.resolveChapterIndex(
+            chapters = loaded.parseResult.chapters,
+            fallbackIndex = book.durChapterIndex,
+            targetTitle = book.durChapterTitle,
+        )
         isLoadingBook = false
     }
 
     val chapters = parseResult?.chapters.orEmpty()
+
+    // Live-sync observer: if WebDAV auto-sync pulls newer Android progress AFTER opening,
+    // immediately resolve the exact chapter by title (e.g. 第495章) and jump!
+    LaunchedEffect(book.syncedFromWebDav, book.durChapterTime, book.durChapterIndex, book.durChapterTitle, chapters.size) {
+        if (!isLoadingBook && chapters.isNotEmpty() && book.syncedFromWebDav && book.durChapterTime > lastAppliedRemoteSyncTime) {
+            lastAppliedRemoteSyncTime = book.durChapterTime
+            val syncedIdx = ChapterTitleMatcher.resolveChapterIndex(
+                chapters = chapters,
+                fallbackIndex = book.durChapterIndex,
+                targetTitle = book.durChapterTitle,
+            )
+            if (syncedIdx != currentChapterIdx || book.durChapterPos != (targetCharOffsetOnLoad ?: -1)) {
+                currentChapterIdx = syncedIdx
+                targetCharOffsetOnLoad = book.durChapterPos
+                jumpToLastPageOnChapterChange = false
+                initialEmittedPos = syncedIdx to book.durChapterPos
+            }
+        }
+    }
 
     var showHud by remember { mutableStateOf(false) }
     var showTocSheet by remember { mutableStateOf(false) }
@@ -378,11 +427,17 @@ fun TxtReaderScreen(
             LaunchedEffect(isLoadingBook, currentChapterIdx, safePageIdx, currentPage?.startCharOffset, chapters.size) {
                 if (!isLoadingBook && chapters.isNotEmpty() && currentPage != null) {
                     val chTitle = chapters.getOrNull(currentChapterIdx)?.title ?: ""
+                    val posSig = currentChapterIdx to currentPage.startCharOffset
+                    val userMoved = initialEmittedPos != null && initialEmittedPos != posSig
+                    if (initialEmittedPos == null) {
+                        initialEmittedPos = posSig
+                    }
                     onProgressChanged(
                         currentChapterIdx,
                         currentPage.startCharOffset,
                         chTitle,
                         chapters.size,
+                        userMoved,
                     )
                 }
             }

@@ -71,6 +71,7 @@ import io.miuixreader.engine.reader.BookContentCache
 import io.miuixreader.engine.reader.BookCoverCache
 import io.miuixreader.engine.sync.BackupRestorePayload
 import io.miuixreader.engine.sync.BookFilenameParser
+import io.miuixreader.engine.sync.ChapterTitleMatcher
 import io.miuixreader.engine.sync.SingleSyncResult
 import io.miuixreader.engine.sync.WebDavSyncEngine
 import io.miuixreader.engine.sync.toWebDavConfig
@@ -284,7 +285,26 @@ fun MiuixReaderApp() {
         matchedName: String? = null,
         matchedAuthor: String? = null,
     ) {
-        val nextMap = progressMap + (bookId to remote)
+        val currentBook = books.firstOrNull { it.id == bookId }
+        val cached = currentBook?.let { BookContentCache.get(it.id, it.tocRuleId) }
+        val resolvedIdx = if (cached != null && cached.parseResult.chapters.isNotEmpty()) {
+            ChapterTitleMatcher.resolveChapterIndex(
+                chapters = cached.parseResult.chapters,
+                fallbackIndex = remote.durChapterIndex,
+                targetTitle = remote.durChapterTitle,
+            )
+        } else {
+            remote.durChapterIndex
+        }
+        val resolvedTitle = cached?.parseResult?.chapters?.getOrNull(resolvedIdx)?.title
+            ?: remote.durChapterTitle
+            ?: currentBook?.durChapterTitle.orEmpty()
+
+        val savedRemote = remote.copy(
+            durChapterIndex = resolvedIdx,
+            durChapterTitle = resolvedTitle.ifBlank { remote.durChapterTitle },
+        )
+        val nextMap = progressMap + (bookId to savedRemote)
         progressMap = nextMap
         savePersistedProgressMap(nextMap)
         books = books.map { item ->
@@ -292,9 +312,10 @@ fun MiuixReaderApp() {
                 item.copy(
                     name = matchedName?.takeIf { it.isNotBlank() } ?: item.name,
                     author = matchedAuthor?.takeIf { it.isNotBlank() } ?: item.author,
-                    durChapterIndex = remote.durChapterIndex,
+                    durChapterIndex = resolvedIdx,
                     durChapterPos = remote.durChapterPos,
-                    durChapterTitle = remote.durChapterTitle ?: item.durChapterTitle,
+                    durChapterTitle = resolvedTitle,
+                    totalChapters = cached?.parseResult?.chapters?.size ?: item.totalChapters,
                     durChapterTime = remote.durChapterTime,
                     syncedFromWebDav = true,
                 )
@@ -503,29 +524,30 @@ fun MiuixReaderApp() {
     }
 
     LaunchedEffect(targetOpenBookId) {
+        val speedScale = settings.bookAnimSpeedScale.coerceIn(0.5f, 2.0f)
+        val speedSq = speedScale * speedScale
         if (targetOpenBookId != null) {
             val openingId = targetOpenBookId
             presentedBookId = openingId
             isOpeningAnim = true
             bookOpenAnim.snapTo(0f)
-            // Yield 1 frame so Reader mounts cleanly at p=0f before 2x slower graceful HyperOS launch spring!
-            withFrameNanos {}
-            bookOpenAnim.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = 0.93f,
-                    stiffness = 82f,
-                    visibilityThreshold = 0.0005f,
-                ),
-            )
-            isOpeningAnim = false
-
-            // Optional non-blocking WebDAV auto-sync on book open
+            // Kick off non-blocking WebDAV pull right away so synced progress arrives smoothly!
             if (settings.webDavAutoSyncProgress && settings.toWebDavConfig().isConfigured) {
                 books.firstOrNull { it.id == openingId }?.let { b ->
                     triggerSingleBookWebDavSync(b, silent = true)
                 }
             }
+            // Yield 1 frame so Reader mounts cleanly at p=0f before slowed graceful HyperOS launch spring!
+            withFrameNanos {}
+            bookOpenAnim.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.93f,
+                    stiffness = 48f * speedSq,
+                    visibilityThreshold = 0.0005f,
+                ),
+            )
+            isOpeningAnim = false
         } else if (presentedBookId != null) {
             val closingId = presentedBookId
             isOpeningAnim = false
@@ -538,12 +560,12 @@ fun MiuixReaderApp() {
                     launchCoverRect = freshRect
                 }
             }
-            // HyperOS frame-calibrated close curve (~390ms): fast rounded detachment, silky deceleration!
+            // Slowed, unhurried HyperOS close curve scaled by user's bookAnimSpeedScale!
             bookOpenAnim.animateTo(
                 targetValue = 0f,
                 animationSpec = spring(
                     dampingRatio = 0.91f,
-                    stiffness = 245f,
+                    stiffness = 115f * speedSq,
                     visibilityThreshold = 0.0005f,
                 ),
             )
@@ -642,8 +664,7 @@ fun MiuixReaderApp() {
                     durChapterPos = matchedPlaceholder?.durChapterPos ?: 0,
                     durChapterTitle = matchedPlaceholder?.durChapterTitle.orEmpty(),
                     totalChapters = matchedPlaceholder?.totalChapters ?: 1,
-                    durChapterTime = matchedPlaceholder?.durChapterTime?.takeIf { it > 0L }
-                        ?: PlatformBridge.currentTimeMillis(),
+                    durChapterTime = matchedPlaceholder?.durChapterTime?.takeIf { it > 0L } ?: 0L,
                     readTimeMillis = matchedPlaceholder?.readTimeMillis ?: 0L,
                     isPinned = matchedPlaceholder?.isPinned ?: false,
                     isFavorite = matchedPlaceholder?.isFavorite ?: false,
@@ -1107,31 +1128,49 @@ fun MiuixReaderApp() {
                                         isLandscape16x9 = isLandscape16x9,
                                         deferLoading = isOpeningAnim,
                                         onUpdateSettings = { updateSettings(it) },
-                                        onProgressChanged = { chIdx, charOffset, chTitle, total ->
-                                            val now = PlatformBridge.currentTimeMillis()
-                                            val updatedProgress = LegadoBookProgress(
-                                                name = presentedBook.name,
-                                                author = presentedBook.author,
-                                                durChapterIndex = chIdx,
-                                                durChapterPos = charOffset,
-                                                durChapterTime = now,
-                                                durChapterTitle = chTitle,
-                                            )
-                                            val nextMap = progressMap + (presentedBook.id to updatedProgress)
-                                            progressMap = nextMap
-                                            savePersistedProgressMap(nextMap)
+                                        onProgressChanged = { chIdx, charOffset, chTitle, total, userMoved ->
+                                            val latestBook = books.firstOrNull { it.id == presentedBook.id } ?: presentedBook
+                                            if (userMoved) {
+                                                val now = PlatformBridge.currentTimeMillis()
+                                                val updatedProgress = LegadoBookProgress(
+                                                    name = latestBook.name,
+                                                    author = latestBook.author,
+                                                    durChapterIndex = chIdx,
+                                                    durChapterPos = charOffset,
+                                                    durChapterTime = now,
+                                                    durChapterTitle = chTitle,
+                                                )
+                                                val nextMap = progressMap + (presentedBook.id to updatedProgress)
+                                                progressMap = nextMap
+                                                savePersistedProgressMap(nextMap)
 
-                                            books = books.map { item ->
-                                                if (item.id == presentedBook.id) {
-                                                    item.copy(
-                                                        durChapterIndex = chIdx,
-                                                        durChapterPos = charOffset,
-                                                        durChapterTitle = chTitle,
-                                                        totalChapters = total,
-                                                        durChapterTime = now,
-                                                    )
-                                                } else {
-                                                    item
+                                                books = books.map { item ->
+                                                    if (item.id == presentedBook.id) {
+                                                        item.copy(
+                                                            durChapterIndex = chIdx,
+                                                            durChapterPos = charOffset,
+                                                            durChapterTitle = chTitle,
+                                                            totalChapters = total,
+                                                            durChapterTime = now,
+                                                            syncedFromWebDav = false,
+                                                        )
+                                                    } else {
+                                                        item
+                                                    }
+                                                }
+                                            } else {
+                                                // Initial mount: update totalChapters & resolved title/index WITHOUT
+                                                // bumping durChapterTime so unread books never block WebDAV cloud pulls!
+                                                books = books.map { item ->
+                                                    if (item.id == presentedBook.id) {
+                                                        item.copy(
+                                                            durChapterIndex = chIdx,
+                                                            durChapterTitle = chTitle.ifBlank { item.durChapterTitle },
+                                                            totalChapters = total,
+                                                        )
+                                                    } else {
+                                                        item
+                                                    }
                                                 }
                                             }
                                         },
