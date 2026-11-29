@@ -3,6 +3,7 @@ package io.miuixreader.engine.reader
 import io.miuixreader.engine.epub.EpubParser
 import io.miuixreader.engine.txt.LegadoTxtTocEngine
 import io.miuixreader.model.BookFormat
+import io.miuixreader.model.LegadoTxtTocRule
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.PlatformBridge
 
@@ -47,7 +48,11 @@ object BookContentCache {
             if (parsedEpub != null && parsedEpub.chapters.isNotEmpty()) {
                 val result = LegadoTxtTocEngine.ParseResult(
                     chapters = parsedEpub.chapters,
-                    matchedRuleName = "EPUB 原生目录 (${parsedEpub.chapters.size} 章)",
+                    matchedRule = LegadoTxtTocRule(
+                        id = -100L,
+                        name = "EPUB 原生目录 (${parsedEpub.chapters.size} 章)",
+                        rule = "OPF Spine + NCX/NAV",
+                    ),
                 )
                 return CachedBookContent(
                     bookId = book.id,
