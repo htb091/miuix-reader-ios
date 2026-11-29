@@ -182,7 +182,7 @@ object WebDavSyncEngine {
     }
 
     /**
-     * Finds the best-matching cloud `bookProgress/*.json` filename for a local book:
+     * Finds the best-matching cloud bookProgress JSON filename for a local book:
      * 1. Exact `<name>_<author>.json`
      * 2. Normalized title match against Android's `<cloudName>_<cloudAuthor>.json`
      */
