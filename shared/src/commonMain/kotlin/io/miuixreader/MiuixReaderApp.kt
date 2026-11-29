@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -57,6 +58,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -64,7 +66,9 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
+import io.miuixreader.engine.epub.EpubParser
 import io.miuixreader.engine.reader.BookContentCache
+import io.miuixreader.engine.reader.BookCoverCache
 import io.miuixreader.engine.sync.BackupRestorePayload
 import io.miuixreader.engine.sync.BookFilenameParser
 import io.miuixreader.engine.sync.SingleSyncResult
@@ -86,6 +90,7 @@ import io.miuixreader.ui.miuix.hyperOsPressScale
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
 import io.miuixreader.ui.sample.SampleBooks
 import io.miuixreader.ui.screens.BookshelfScreen
+import io.miuixreader.ui.screens.PdfReaderScreen
 import io.miuixreader.ui.screens.SettingsScreen
 import io.miuixreader.ui.screens.StatsScreen
 import io.miuixreader.ui.screens.TxtReaderScreen
@@ -480,12 +485,12 @@ fun MiuixReaderApp() {
         }
     }
 
-    // Idle background preload of the top 2 most recently read TXT books so opening feels 0ms-instant!
+    // Idle background preload of the top 2 most recently read TXT/EPUB books so opening feels 0ms-instant!
     LaunchedEffect(books, presentedBookId) {
         if (presentedBookId != null) return@LaunchedEffect
         delay(450)
         val candidates = books
-            .filter { it.format == BookFormat.TXT && it.filePath != null }
+            .filter { (it.format == BookFormat.TXT || it.format == BookFormat.EPUB) && it.filePath != null }
             .sortedByDescending { if (it.isPinned) Long.MAX_VALUE else it.durChapterTime }
             .take(2)
         withContext(Dispatchers.Default) {
@@ -503,13 +508,13 @@ fun MiuixReaderApp() {
             presentedBookId = openingId
             isOpeningAnim = true
             bookOpenAnim.snapTo(0f)
-            // Yield 1 frame so Reader mounts cleanly at p=0f before HyperOS launch spring starts!
+            // Yield 1 frame so Reader mounts cleanly at p=0f before 2x slower graceful HyperOS launch spring!
             withFrameNanos {}
             bookOpenAnim.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.94f,
-                    stiffness = 290f,
+                    dampingRatio = 0.93f,
+                    stiffness = 82f,
                     visibilityThreshold = 0.0005f,
                 ),
             )
@@ -601,12 +606,21 @@ fun MiuixReaderApp() {
             .filter { it.filePath !in existingPaths }
             .mapIndexed { idx, file ->
                 val parsed = BookFilenameParser.parseFromFileName(file.fileName)
+                val epubMeta = if (file.format == BookFormat.EPUB) {
+                    PlatformBridge.readLocalFileBytes(file.filePath)?.let { bytes ->
+                        runCatching { EpubParser.extractMetadataAndCover(bytes) }.getOrNull()
+                    }
+                } else {
+                    null
+                }
+                val resolvedTitle = parsed.title.ifBlank { epubMeta?.title.orEmpty() }.ifBlank { file.fileName }
+                val resolvedAuthor = parsed.author.ifBlank { epubMeta?.author.orEmpty() }
                 val id = "local-${file.fileName}"
                 if (id in deletedIds) {
                     deletedIds = deletedIds - id
                     saveDeletedIds(deletedIds)
                 }
-                val fileKey = BookFilenameParser.normalizedTitleKey(parsed.title)
+                val fileKey = BookFilenameParser.normalizedTitleKey(resolvedTitle)
                 val matchedPlaceholder = forceBindPlaceholder ?: books.firstOrNull { b ->
                     b.isCloudPlaceholder &&
                         BookFilenameParser.normalizedTitleKey(b.name).let { pk ->
@@ -618,8 +632,8 @@ fun MiuixReaderApp() {
                 }
                 val rawBook = LocalBook(
                     id = id,
-                    name = matchedPlaceholder?.name?.ifBlank { parsed.title } ?: parsed.title,
-                    author = matchedPlaceholder?.author?.ifBlank { parsed.author } ?: parsed.author,
+                    name = matchedPlaceholder?.name?.ifBlank { resolvedTitle } ?: resolvedTitle,
+                    author = matchedPlaceholder?.author?.ifBlank { resolvedAuthor } ?: resolvedAuthor,
                     format = file.format,
                     filePath = file.filePath,
                     coverTintHex = matchedPlaceholder?.coverTintHex
@@ -1044,52 +1058,90 @@ fun MiuixReaderApp() {
                                             // Frame 220..223: crisp while card is large, fades cleanly out over p=0.56..0.28!
                                             ((p - 0.28f) / 0.28f).coerceIn(0f, 1f)
                                         } else {
-                                            // Frame 165..167: fast clean emergence as card expands
-                                            ((p - 0.08f) / 0.28f).coerceIn(0f, 1f)
+                                            // Unhurried graceful emergence matching 2x slower open curve
+                                            ((p - 0.12f) / 0.34f).coerceIn(0f, 1f)
                                         }
                                     },
                             ) {
-                                TxtReaderScreen(
-                                    book = presentedBook,
-                                    settings = settings,
-                                    isLandscape16x9 = isLandscape16x9,
-                                    deferLoading = isOpeningAnim,
-                                    onUpdateSettings = { updateSettings(it) },
-                                    onProgressChanged = { chIdx, charOffset, chTitle, total ->
-                                        val now = PlatformBridge.currentTimeMillis()
-                                        val updatedProgress = LegadoBookProgress(
-                                            name = presentedBook.name,
-                                            author = presentedBook.author,
-                                            durChapterIndex = chIdx,
-                                            durChapterPos = charOffset,
-                                            durChapterTime = now,
-                                            durChapterTitle = chTitle,
-                                        )
-                                        val nextMap = progressMap + (presentedBook.id to updatedProgress)
-                                        progressMap = nextMap
-                                        savePersistedProgressMap(nextMap)
+                                if (presentedBook.format == BookFormat.PDF && presentedBook.filePath != null) {
+                                    PdfReaderScreen(
+                                        book = presentedBook,
+                                        settings = settings,
+                                        isLandscape16x9 = isLandscape16x9,
+                                        deferLoading = isOpeningAnim,
+                                        isClosing = isClosing,
+                                        onProgressChanged = { pageIdx, totalPages, pageLabel ->
+                                            val now = PlatformBridge.currentTimeMillis()
+                                            val updatedProgress = LegadoBookProgress(
+                                                name = presentedBook.name,
+                                                author = presentedBook.author,
+                                                durChapterIndex = pageIdx,
+                                                durChapterPos = 0,
+                                                durChapterTime = now,
+                                                durChapterTitle = pageLabel,
+                                            )
+                                            val nextMap = progressMap + (presentedBook.id to updatedProgress)
+                                            progressMap = nextMap
+                                            savePersistedProgressMap(nextMap)
 
-                                        books = books.map { item ->
-                                            if (item.id == presentedBook.id) {
-                                                item.copy(
-                                                    durChapterIndex = chIdx,
-                                                    durChapterPos = charOffset,
-                                                    durChapterTitle = chTitle,
-                                                    totalChapters = total,
-                                                    durChapterTime = now,
-                                                )
-                                            } else {
-                                                item
+                                            books = books.map { item ->
+                                                if (item.id == presentedBook.id) {
+                                                    item.copy(
+                                                        durChapterIndex = pageIdx,
+                                                        durChapterPos = 0,
+                                                        durChapterTitle = pageLabel,
+                                                        totalChapters = totalPages,
+                                                        durChapterTime = now,
+                                                    )
+                                                } else {
+                                                    item
+                                                }
                                             }
-                                        }
-                                    },
-                                    onBack = { targetOpenBookId = null },
-                                )
+                                        },
+                                        onBack = { targetOpenBookId = null },
+                                    )
+                                } else {
+                                    TxtReaderScreen(
+                                        book = presentedBook,
+                                        settings = settings,
+                                        isLandscape16x9 = isLandscape16x9,
+                                        deferLoading = isOpeningAnim,
+                                        onUpdateSettings = { updateSettings(it) },
+                                        onProgressChanged = { chIdx, charOffset, chTitle, total ->
+                                            val now = PlatformBridge.currentTimeMillis()
+                                            val updatedProgress = LegadoBookProgress(
+                                                name = presentedBook.name,
+                                                author = presentedBook.author,
+                                                durChapterIndex = chIdx,
+                                                durChapterPos = charOffset,
+                                                durChapterTime = now,
+                                                durChapterTitle = chTitle,
+                                            )
+                                            val nextMap = progressMap + (presentedBook.id to updatedProgress)
+                                            progressMap = nextMap
+                                            savePersistedProgressMap(nextMap)
+
+                                            books = books.map { item ->
+                                                if (item.id == presentedBook.id) {
+                                                    item.copy(
+                                                        durChapterIndex = chIdx,
+                                                        durChapterPos = charOffset,
+                                                        durChapterTitle = chTitle,
+                                                        totalChapters = total,
+                                                        durChapterTime = now,
+                                                    )
+                                                } else {
+                                                    item
+                                                }
+                                            }
+                                        },
+                                        onBack = { targetOpenBookId = null },
+                                    )
+                                }
                             }
                         }
 
                         // Solid Matte Flying Book Cover: pixel-locked to Reader Mask frame!
-                        // Matches HyperOS Frame 165-167 (fast fade-out on open) & Frame 221-227 (solid glide into exact slot)!
                         if (showCoverOverlay) {
                             val startWidthDp = with(density) { startRect.width.coerceAtLeast(48f).toDp() }
                             val startHeightDp = with(density) { startRect.height.coerceAtLeast(64f).toDp() }
@@ -1117,8 +1169,8 @@ fun MiuixReaderApp() {
                                             // Frame 221..223: fades IN smoothly over p=0.54..0.28, 100% SOLID for final glide!
                                             ((0.54f - clampedP) / 0.26f).coerceIn(0f, 1f)
                                         } else {
-                                            // Frame 165..167: cover fades OUT rapidly over p=0.00..0.30
-                                            ((0.30f - clampedP) / 0.30f).coerceIn(0f, 1f)
+                                            // Unhurried smooth fade-out matching 2x slower open curve
+                                            ((0.38f - clampedP) / 0.38f).coerceIn(0f, 1f)
                                         }
                                     },
                             )
@@ -1348,6 +1400,7 @@ private fun FlyingBookCoverCard(
 ) {
     val baseTint = Color(book.coverTintHex)
     val coverShape = RoundedCornerShape(13.dp)
+    val coverBitmap = remember(book.id) { BookCoverCache.getBitmap(book.id) }
     Box(
         modifier = modifier
             .clip(coverShape)
@@ -1359,81 +1412,107 @@ private fun FlyingBookCoverCard(
                         baseTint.copy(alpha = 0.76f),
                     ),
                 ),
-            )
-            .padding(8.dp),
+            ),
     ) {
+        if (coverBitmap != null) {
+            Image(
+                bitmap = coverBitmap,
+                contentDescription = book.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to Color.Black.copy(alpha = 0.12f),
+                            0.55f to Color.Transparent,
+                            1.0f to Color.Black.copy(alpha = 0.52f),
+                        ),
+                    ),
+            )
+        }
         Box(
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .clip(RoundedCornerShape(6.dp))
-                .background(Color.Black.copy(alpha = 0.24f))
-                .padding(horizontal = 5.dp, vertical = 2.dp),
-        ) {
-            Text(
-                text = book.format.badge,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White,
-            )
-        }
-
-        Column(
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .padding(top = 12.dp, bottom = 16.dp),
-        ) {
-            Text(
-                text = book.name,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-                color = Color.White,
-                maxLines = 3,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (book.author.isNotBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = book.author,
-                    fontSize = 10.sp,
-                    color = Color.White.copy(alpha = 0.85f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-
-        val pct = (book.progressPercent * 100).toInt()
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth(),
+                .fillMaxSize()
+                .padding(8.dp),
         ) {
             Box(
                 modifier = Modifier
+                    .align(Alignment.TopEnd)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.24f))
+                    .background(Color.Black.copy(alpha = 0.32f))
                     .padding(horizontal = 5.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = if (pct > 0) "$pct%" else "未读",
+                    text = book.format.badge,
                     fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
                     color = Color.White,
                 )
             }
-            Spacer(modifier = Modifier.height(4.dp))
-            Box(
+
+            if (coverBitmap == null) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(top = 12.dp, bottom = 16.dp),
+                ) {
+                    Text(
+                        text = book.name,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (book.author.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = book.author,
+                            fontSize = 10.sp,
+                            color = Color.White.copy(alpha = 0.85f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            val pct = (book.progressPercent * 100).toInt()
+            Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(Color.White.copy(alpha = 0.22f)),
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth(),
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(book.progressPercent.coerceIn(0f, 1f))
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.30f))
+                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = if (pct > 0) "$pct%" else "未读",
+                        fontSize = 9.sp,
+                        color = Color.White,
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
                         .height(2.5.dp)
-                        .background(Color.White.copy(alpha = 0.9f)),
-                )
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.28f)),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(book.progressPercent.coerceIn(0f, 1f))
+                            .height(2.5.dp)
+                            .background(Color.White.copy(alpha = 0.92f)),
+                    )
+                }
             }
         }
     }

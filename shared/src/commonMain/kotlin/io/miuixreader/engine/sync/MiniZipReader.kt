@@ -47,6 +47,88 @@ object MiniZipReader {
         return result
     }
 
+    /**
+     * Lists all normalized entry paths inside a ZIP/EPUB archive in Central Directory order.
+     */
+    fun listEntryNames(zipBytes: ByteArray): List<String> {
+        val eocdOffset = findEndOfCentralDirectory(zipBytes) ?: return emptyList()
+        val totalEntries = readU16LE(zipBytes, eocdOffset + 10)
+        val cdOffset = readU32LE(zipBytes, eocdOffset + 16).toInt()
+        if (cdOffset < 0 || cdOffset >= zipBytes.size) return emptyList()
+
+        val names = ArrayList<String>(totalEntries)
+        var cursor = cdOffset
+        for (i in 0 until totalEntries) {
+            if (cursor + 46 > zipBytes.size) break
+            if (readU32LE(zipBytes, cursor) != 0x02014B50L) break
+            val nameLen = readU16LE(zipBytes, cursor + 28)
+            val extraLen = readU16LE(zipBytes, cursor + 30)
+            val commentLen = readU16LE(zipBytes, cursor + 32)
+            val nameStart = cursor + 46
+            if (nameStart + nameLen > zipBytes.size) break
+            names.add(zipBytes.copyOfRange(nameStart, nameStart + nameLen).decodeToString())
+            cursor = nameStart + nameLen + extraLen + commentLen
+        }
+        return names
+    }
+
+    /**
+     * Extracts entries matching normalized archive paths (case-insensitive fallback) while preserving
+     * the requested path key. Ideal for EPUB `META-INF/container.xml`, `.opf`, NCX/NAV, XHTML, and covers.
+     */
+    fun extractByExactPaths(
+        zipBytes: ByteArray,
+        wantedPaths: Set<String>,
+    ): Map<String, ByteArray> {
+        if (wantedPaths.isEmpty()) return emptyMap()
+        val eocdOffset = findEndOfCentralDirectory(zipBytes) ?: return emptyMap()
+        val totalEntries = readU16LE(zipBytes, eocdOffset + 10)
+        val cdOffset = readU32LE(zipBytes, eocdOffset + 16).toInt()
+        if (cdOffset < 0 || cdOffset >= zipBytes.size) return emptyMap()
+
+        val normalizedWanted = HashMap<String, String>(wantedPaths.size)
+        for (p in wantedPaths) {
+            normalizedWanted[normalizeZipPath(p).lowercase()] = p
+        }
+
+        val result = LinkedHashMap<String, ByteArray>()
+        var cursor = cdOffset
+        for (i in 0 until totalEntries) {
+            if (cursor + 46 > zipBytes.size) break
+            if (readU32LE(zipBytes, cursor) != 0x02014B50L) break
+
+            val method = readU16LE(zipBytes, cursor + 10)
+            val compSize = readU32LE(zipBytes, cursor + 20).toInt()
+            val uncompSize = readU32LE(zipBytes, cursor + 24).toInt()
+            val nameLen = readU16LE(zipBytes, cursor + 28)
+            val extraLen = readU16LE(zipBytes, cursor + 30)
+            val commentLen = readU16LE(zipBytes, cursor + 32)
+            val localHeaderOffset = readU32LE(zipBytes, cursor + 42).toInt()
+
+            val nameStart = cursor + 46
+            if (nameStart + nameLen > zipBytes.size) break
+            val entryName = zipBytes.copyOfRange(nameStart, nameStart + nameLen).decodeToString()
+            cursor = nameStart + nameLen + extraLen + commentLen
+
+            val norm = normalizeZipPath(entryName).lowercase()
+            val requestedKey = normalizedWanted[norm]
+            if (requestedKey != null && requestedKey !in result) {
+                val data = readLocalEntryData(zipBytes, localHeaderOffset, method, compSize, uncompSize)
+                if (data != null) {
+                    result[requestedKey] = data
+                    if (result.size >= normalizedWanted.size) break
+                }
+            }
+        }
+        return result
+    }
+
+    fun extractSinglePath(zipBytes: ByteArray, path: String): ByteArray? =
+        extractByExactPaths(zipBytes, setOf(path))[path]
+
+    private fun normalizeZipPath(raw: String): String =
+        raw.replace('\\', '/').trimStart('/')
+
     private fun readLocalEntryData(
         zip: ByteArray,
         localOffset: Int,

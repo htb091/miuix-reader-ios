@@ -445,14 +445,14 @@ fun SettingsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Miuix Reader · iOS 16 (v0.9.0 书架备份恢复与动效精修版)",
+                        text = "Miuix Reader · iOS 16 (v1.0.0 原生 EPUB / PDF 引擎版)",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MiuixTheme.colorScheme.onSurface,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "支持将安卓 Legado backup*.zip 书架直接恢复至本地书架并自动绑定进度、原版 Miuix 顶栏并行渐入渐出，以及逐帧校准的 HyperOS 开关书动效。",
+                        text = "全格式支持 TXT / EPUB 2&3（OPF 封面与目录解析、60fps 视差翻页与完整排版控制）及原生 Apple PDFKit 矢量 PDF 阅读，完美兼容安卓 Legado WebDAV 进度互通。",
                         fontSize = 12.sp,
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )

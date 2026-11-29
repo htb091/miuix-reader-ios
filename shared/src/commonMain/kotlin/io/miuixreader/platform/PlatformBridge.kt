@@ -1,5 +1,6 @@
 package io.miuixreader.platform
 
+import androidx.compose.ui.graphics.ImageBitmap
 import io.miuixreader.model.BookFormat
 
 data class ImportedBookFile(
@@ -13,6 +14,17 @@ data class WebDavHttpResponse(
     val statusCode: Int,
     val body: ByteArray? = null,
     val errorMessage: String? = null,
+)
+
+data class PdfOutlineEntry(
+    val title: String,
+    val pageIndex: Int,
+    val depth: Int = 0,
+)
+
+data class PdfDocumentInfo(
+    val pageCount: Int,
+    val outline: List<PdfOutlineEntry>,
 )
 
 expect object PlatformBridge {
@@ -30,6 +42,9 @@ expect object PlatformBridge {
     fun saveString(key: String, value: String)
     fun loadString(key: String): String?
     fun currentTimeMillis(): Long
+    fun decodeImageBitmap(bytes: ByteArray): ImageBitmap?
+    fun renderPdfCoverThumbnail(filePath: String, maxWidthPx: Int = 300): ByteArray?
+    fun inspectPdfDocument(filePath: String): PdfDocumentInfo?
     fun webDavRequest(
         method: String,
         urlString: String,

@@ -2,11 +2,15 @@
 
 package io.miuixreader.platform
 
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import io.miuixreader.model.BookFormat
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
+import org.jetbrains.skia.Image as SkiaImage
 import platform.CoreFoundation.CFStringConvertEncodingToNSStringEncoding
+import platform.CoreGraphics.CGSizeMake
 import platform.Foundation.NSData
 import platform.Foundation.NSDate
 import platform.Foundation.NSDocumentDirectory
@@ -29,9 +33,12 @@ import platform.Foundation.setHTTPMethod
 import platform.Foundation.setValue
 import platform.Foundation.timeIntervalSince1970
 import platform.Foundation.writeToFile
+import platform.PDFKit.PDFDocument
+import platform.PDFKit.PDFOutline
 import platform.UIKit.UIApplication
 import platform.UIKit.UIDocumentPickerDelegateProtocol
 import platform.UIKit.UIDocumentPickerViewController
+import platform.UIKit.UIImageJPEGRepresentation
 import platform.UIKit.UIImpactFeedbackGenerator
 import platform.UIKit.UIImpactFeedbackStyle
 import platform.UIKit.UIViewController
@@ -196,6 +203,49 @@ actual object PlatformBridge {
         NSUserDefaults.standardUserDefaults.stringForKey(key)
 
     actual fun currentTimeMillis(): Long = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
+
+    actual fun decodeImageBitmap(bytes: ByteArray): ImageBitmap? = runCatching {
+        SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap()
+    }.getOrNull()
+
+    actual fun renderPdfCoverThumbnail(filePath: String, maxWidthPx: Int): ByteArray? = runCatching {
+        val url = NSURL.fileURLWithPath(filePath)
+        val doc = PDFDocument(uRL = url)
+        if (doc.pageCount.toInt() <= 0) return@runCatching null
+        val page = doc.pageAtIndex(0uL) ?: return@runCatching null
+        val w = maxWidthPx.toDouble().coerceIn(120.0, 600.0)
+        val h = w / 0.69
+        // forBox = 1L corresponds to kPDFDisplayBoxCropBox
+        val img = page.thumbnailOfSize(CGSizeMake(w, h), forBox = 1L)
+        val jpegData = UIImageJPEGRepresentation(img, 0.82) ?: return@runCatching null
+        nsDataToByteArray(jpegData)
+    }.getOrNull()
+
+    actual fun inspectPdfDocument(filePath: String): PdfDocumentInfo? = runCatching {
+        val url = NSURL.fileURLWithPath(filePath)
+        val doc = PDFDocument(uRL = url)
+        val count = doc.pageCount.toInt()
+        if (count <= 0) return@runCatching null
+        val outlineEntries = mutableListOf<PdfOutlineEntry>()
+        fun walk(node: PDFOutline, depth: Int) {
+            val childCount = node.numberOfChildren.toInt()
+            for (i in 0 until childCount) {
+                if (outlineEntries.size >= 300) return
+                val child = node.childAtIndex(i.toULong()) ?: continue
+                val label = child.label?.trim().orEmpty()
+                val destPage = child.destination?.page
+                val pageIdx = if (destPage != null) doc.indexForPage(destPage).toInt() else -1
+                if (label.isNotBlank() && pageIdx in 0 until count) {
+                    outlineEntries.add(PdfOutlineEntry(title = label, pageIndex = pageIdx, depth = depth))
+                }
+                if (depth < 2) {
+                    walk(child, depth + 1)
+                }
+            }
+        }
+        doc.outlineRoot?.let { walk(it, 0) }
+        PdfDocumentInfo(pageCount = count, outline = outlineEntries)
+    }.getOrNull()
 
     actual fun webDavRequest(
         method: String,

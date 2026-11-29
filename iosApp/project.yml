@@ -50,6 +50,8 @@ targets:
           - "-framework"
           - "CoreText"
           - "-framework"
+          - "PDFKit"
+          - "-framework"
           - "UIKit"
           - "-framework"
           - "UniformTypeIdentifiers"

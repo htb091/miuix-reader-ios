@@ -10,6 +10,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,7 +53,9 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -61,6 +64,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.miuixreader.engine.reader.BookCoverCache
+import io.miuixreader.model.BookFormat
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.PlatformBridge
 import io.miuixreader.ui.icons.MiuixReaderIcons
@@ -69,6 +74,8 @@ import io.miuixreader.ui.miuix.MiuixGlassHighlightButton
 import io.miuixreader.ui.miuix.MiuixGlassListPopup
 import io.miuixreader.ui.miuix.MiuixMorphingTopBar
 import io.miuixreader.ui.miuix.MiuixSegmentedTabs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.PopupPositionProvider
@@ -474,6 +481,21 @@ private fun BookGridItem(
     val baseTint = Color(book.coverTintHex)
     val coverShape = RoundedCornerShape(13.dp)
     var coverBounds by remember { mutableStateOf<Rect?>(null) }
+    var coverBitmap by remember(book.id, book.filePath) {
+        mutableStateOf<ImageBitmap?>(BookCoverCache.getBitmap(book.id))
+    }
+    LaunchedEffect(book.id, book.filePath) {
+        if (book.filePath != null && book.format != BookFormat.TXT) {
+            val (checked, cached) = BookCoverCache.getIfChecked(book.id)
+            if (checked) {
+                coverBitmap = cached
+            } else {
+                coverBitmap = withContext(Dispatchers.Default) {
+                    BookCoverCache.loadOrGetBlocking(book)
+                }
+            }
+        }
+    }
 
     Column(
         modifier = modifier
@@ -514,114 +536,142 @@ private fun BookGridItem(
                             baseTint.copy(alpha = 0.76f),
                         ),
                     ),
-                )
-                .padding(8.dp),
+                ),
         ) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.align(Alignment.TopStart),
-            ) {
-                if (book.isPinned) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(Color.Black.copy(alpha = 0.32f))
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = "顶",
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White,
-                        )
-                    }
-                }
-                if (book.isFavorite) {
-                    Icon(
-                        imageVector = MiuixReaderIcons.StarFilled,
-                        contentDescription = "已收藏",
-                        tint = Color(0xFFFFD166),
-                        modifier = Modifier.size(13.dp),
-                    )
-                }
+            if (coverBitmap != null) {
+                Image(
+                    bitmap = coverBitmap!!,
+                    contentDescription = book.name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                // Subtle bottom scrim keeps progress pill crisp over bright cover art
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to Color.Black.copy(alpha = 0.12f),
+                                0.55f to Color.Transparent,
+                                1.0f to Color.Black.copy(alpha = 0.52f),
+                            ),
+                        ),
+                )
             }
 
             Box(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(
-                        if (book.isCloudPlaceholder) Color(0xFF0A84FF).copy(alpha = 0.78f)
-                        else Color.Black.copy(alpha = 0.24f),
-                    )
-                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                    .fillMaxSize()
+                    .padding(8.dp),
             ) {
-                Text(
-                    text = if (book.isCloudPlaceholder) "云端" else book.format.badge,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White,
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(top = 12.dp, bottom = 16.dp),
-            ) {
-                Text(
-                    text = book.name,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                    maxLines = 3,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (book.author.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = book.author,
-                        fontSize = 10.sp,
-                        color = Color.White.copy(alpha = 0.85f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.align(Alignment.TopStart),
+                ) {
+                    if (book.isPinned) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color.Black.copy(alpha = 0.36f))
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                        ) {
+                            Text(
+                                text = "顶",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                            )
+                        }
+                    }
+                    if (book.isFavorite) {
+                        Icon(
+                            imageVector = MiuixReaderIcons.StarFilled,
+                            contentDescription = "已收藏",
+                            tint = Color(0xFFFFD166),
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
                 }
-            }
 
-            val pct = (book.progressPercent * 100).toInt()
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .fillMaxWidth(),
-            ) {
                 Box(
                     modifier = Modifier
+                        .align(Alignment.TopEnd)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color.Black.copy(alpha = 0.24f))
+                        .background(
+                            if (book.isCloudPlaceholder) Color(0xFF0A84FF).copy(alpha = 0.78f)
+                            else Color.Black.copy(alpha = 0.34f),
+                        )
                         .padding(horizontal = 5.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = if (pct > 0) "$pct%" else "未读",
+                        text = if (book.isCloudPlaceholder) "云端" else book.format.badge,
                         fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
                         color = Color.White,
                     )
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Box(
+
+                if (coverBitmap == null) {
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(top = 12.dp, bottom = 16.dp),
+                    ) {
+                        Text(
+                            text = book.name,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (book.author.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = book.author,
+                                fontSize = 10.sp,
+                                color = Color.White.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                val pct = (book.progressPercent * 100).toInt()
+                Column(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(2.5.dp)
-                        .clip(RoundedCornerShape(2.dp))
-                        .background(Color.White.copy(alpha = 0.22f)),
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth(),
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(book.progressPercent.coerceIn(0f, 1f))
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.32f))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = if (pct > 0) "$pct%" else "未读",
+                            fontSize = 9.sp,
+                            color = Color.White,
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
                             .height(2.5.dp)
-                            .background(Color.White.copy(alpha = 0.9f)),
-                    )
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White.copy(alpha = 0.28f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(book.progressPercent.coerceIn(0f, 1f))
+                                .height(2.5.dp)
+                                .background(Color.White.copy(alpha = 0.92f)),
+                        )
+                    }
                 }
             }
         }
@@ -655,6 +705,21 @@ private fun BookListItem(
 ) {
     val baseTint = Color(book.coverTintHex)
     var thumbBounds by remember { mutableStateOf<Rect?>(null) }
+    var coverBitmap by remember(book.id, book.filePath) {
+        mutableStateOf<ImageBitmap?>(BookCoverCache.getBitmap(book.id))
+    }
+    LaunchedEffect(book.id, book.filePath) {
+        if (book.filePath != null && book.format != BookFormat.TXT) {
+            val (checked, cached) = BookCoverCache.getIfChecked(book.id)
+            if (checked) {
+                coverBitmap = cached
+            } else {
+                coverBitmap = withContext(Dispatchers.Default) {
+                    BookCoverCache.loadOrGetBlocking(book)
+                }
+            }
+        }
+    }
 
     Card(
         modifier = Modifier
@@ -691,12 +756,21 @@ private fun BookListItem(
                     .clip(RoundedCornerShape(9.dp))
                     .background(baseTint),
             ) {
-                Text(
-                    text = if (book.isCloudPlaceholder) "云端" else book.format.badge,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White,
-                )
+                if (coverBitmap != null) {
+                    Image(
+                        bitmap = coverBitmap!!,
+                        contentDescription = book.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                } else {
+                    Text(
+                        text = if (book.isCloudPlaceholder) "云端" else book.format.badge,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {

@@ -206,10 +206,10 @@ object HyperOsMotion {
     val MorphArcX = CubicBezierEasing(0.30f, 0.06f, 0.28f, 1.0f)
     val MorphArcY = CubicBezierEasing(0.22f, 0.30f, 0.26f, 1.0f)
 
-    // HyperOS 3 frame-by-frame calibrated app open / close curves (decoupled pos, width, height!)
-    val HyperOsLaunchPos = CubicBezierEasing(0.14f, 0.90f, 0.22f, 1.0f)
-    val HyperOsLaunchWidth = CubicBezierEasing(0.18f, 0.86f, 0.24f, 1.0f)
-    val HyperOsLaunchHeight = CubicBezierEasing(0.22f, 0.82f, 0.26f, 1.0f)
+    // HyperOS 3 app open curves (tuned for 2x slower ~530ms unhurried, graceful expansion!)
+    val HyperOsLaunchPos = CubicBezierEasing(0.26f, 0.74f, 0.34f, 1.0f)
+    val HyperOsLaunchWidth = CubicBezierEasing(0.30f, 0.68f, 0.38f, 1.0f)
+    val HyperOsLaunchHeight = CubicBezierEasing(0.34f, 0.64f, 0.42f, 1.0f)
 
     // On close, height contracts faster early on (floating card feel), then decelerates smoothly into slot
     val HyperOsClosePos = CubicBezierEasing(0.20f, 0.86f, 0.25f, 1.0f)
