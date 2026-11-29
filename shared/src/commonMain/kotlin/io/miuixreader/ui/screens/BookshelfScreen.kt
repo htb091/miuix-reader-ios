@@ -11,7 +11,6 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -98,6 +97,7 @@ fun BookshelfScreen(
     onTogglePin: (LocalBook) -> Unit,
     onToggleFavorite: (LocalBook) -> Unit,
     onSyncBookWebDav: (LocalBook) -> Unit,
+    onUploadBookWebDav: (LocalBook) -> Unit,
     onDeleteBook: (LocalBook) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -386,13 +386,24 @@ fun BookshelfScreen(
                             )
                             ArrowPreference(
                                 title = "主动同步进度（WebDAV）",
-                                summary = "对齐 HapeLee/legado-with-MD3 的 bookProgress 协议（M4 接入实装）",
+                                summary = "双向比对云端 bookProgress 时间戳，同步最新进度",
                                 onClick = {
                                     PlatformBridge.hapticLight()
                                     onSyncBookWebDav(targetBook)
                                     longPressedBook = null
                                 },
                             )
+                            if (targetBook.filePath != null) {
+                                ArrowPreference(
+                                    title = "上传本书到云端 books/",
+                                    summary = "备份本地书籍文件至 Legado 互通 WebDAV 目录",
+                                    onClick = {
+                                        PlatformBridge.hapticLight()
+                                        onUploadBookWebDav(targetBook)
+                                        longPressedBook = null
+                                    },
+                                )
+                            }
                         }
                     }
 
@@ -491,17 +502,10 @@ private fun BookGridItem(
                     Brush.linearGradient(
                         listOf(
                             baseTint,
-                            baseTint.copy(alpha = 0.86f),
-                            baseTint.copy(alpha = 0.72f),
+                            baseTint.copy(alpha = 0.88f),
+                            baseTint.copy(alpha = 0.76f),
                         ),
                     ),
-                )
-                .border(
-                    width = 0.75.dp,
-                    brush = Brush.verticalGradient(
-                        listOf(Color.White.copy(alpha = 0.36f), Color.Transparent),
-                    ),
-                    shape = coverShape,
                 )
                 .padding(8.dp),
         ) {

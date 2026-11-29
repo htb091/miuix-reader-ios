@@ -2,6 +2,10 @@ package io.miuixreader.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -77,6 +81,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.miuixreader.engine.reader.BookContentCache
 import io.miuixreader.engine.reader.PaginatedPage
 import io.miuixreader.engine.reader.PaginationSpec
 import io.miuixreader.engine.reader.ReaderCoverShadowPolicy
@@ -138,28 +143,31 @@ fun TxtReaderScreen(
     book: LocalBook,
     settings: ReaderSettings,
     isLandscape16x9: Boolean,
+    deferLoading: Boolean = false,
     onUpdateSettings: (ReaderSettings) -> Unit,
     onProgressChanged: (chapterIndex: Int, charOffset: Int, chapterTitle: String, totalChapters: Int) -> Unit,
     onBack: () -> Unit,
 ) {
     var selectedRuleId by remember(book.id) { mutableStateOf(book.tocRuleId) }
 
-    // Load local disk TXT files and run Legado chapter regex off the main thread so the HyperOS
-    // book open mask animation renders smoothly at 60fps from frame 0 with zero main-thread hitch!
-    var fullText by remember(book.id, book.filePath) {
-        mutableStateOf(book.sampleContent ?: "")
-    }
-    var parseResult by remember(book.id, book.filePath) {
-        mutableStateOf(
-            if (book.sampleContent != null) {
-                LegadoTxtTocEngine.splitChapters(book.sampleContent, preferredRuleId = book.tocRuleId)
+    // Instant 0ms hit if preloaded in BookContentCache; otherwise defer heavy disk read & regex
+    // until HyperOS open animation completes so launching stays locked at 60fps!
+    val initialCached = remember(book.id, selectedRuleId) {
+        BookContentCache.get(book.id, selectedRuleId)
+            ?: if (book.sampleContent != null) {
+                BookContentCache.loadAndCacheBlocking(book, selectedRuleId)
             } else {
                 null
-            },
-        )
+            }
+    }
+    var fullText by remember(book.id, book.filePath) {
+        mutableStateOf(initialCached?.fullText ?: "")
+    }
+    var parseResult by remember(book.id, book.filePath) {
+        mutableStateOf(initialCached?.parseResult)
     }
     var isLoadingBook by remember(book.id, book.filePath) {
-        mutableStateOf(book.sampleContent == null)
+        mutableStateOf(initialCached == null)
     }
 
     var currentChapterIdx by remember(book.id) {
@@ -169,27 +177,25 @@ fun TxtReaderScreen(
     var targetCharOffsetOnLoad by remember(book.id) { mutableStateOf<Int?>(book.durChapterPos) }
     var jumpToLastPageOnChapterChange by remember(book.id) { mutableStateOf(false) }
 
-    LaunchedEffect(book.id, book.filePath, selectedRuleId) {
-        val textToParse = if (fullText.isNotEmpty()) {
-            fullText
-        } else {
-            withContext(Dispatchers.Default) {
-                when {
-                    book.sampleContent != null -> book.sampleContent
-                    book.format == BookFormat.TXT && book.filePath != null ->
-                        PlatformBridge.readTxtFile(book.filePath)
-                            ?: "无法解码该 TXT 文件，请确认文件存在且编码受支持。"
-                    else ->
-                        "当前文件格式为 ${book.format.badge}。\n\nM3 阶段将接入开源引擎 Readium Swift Toolkit 原生渲染 EPUB / PDF。"
-                }
-            }
+    LaunchedEffect(book.id, book.filePath, selectedRuleId, deferLoading) {
+        val hit = BookContentCache.get(book.id, selectedRuleId)
+        if (hit != null) {
+            fullText = hit.fullText
+            parseResult = hit.parseResult
+            currentChapterIdx = currentChapterIdx.coerceIn(0, (hit.parseResult.chapters.size - 1).coerceAtLeast(0))
+            isLoadingBook = false
+            return@LaunchedEffect
         }
-        val parsed = withContext(Dispatchers.Default) {
-            LegadoTxtTocEngine.splitChapters(textToParse, preferredRuleId = selectedRuleId)
+        // Wait for the HyperOS open mask animation to settle before reading multi-MB files!
+        if (deferLoading) return@LaunchedEffect
+
+        isLoadingBook = true
+        val loaded = withContext(Dispatchers.Default) {
+            BookContentCache.loadAndCacheBlocking(book, selectedRuleId)
         }
-        fullText = textToParse
-        parseResult = parsed
-        currentChapterIdx = currentChapterIdx.coerceIn(0, (parsed.chapters.size - 1).coerceAtLeast(0))
+        fullText = loaded.fullText
+        parseResult = loaded.parseResult
+        currentChapterIdx = currentChapterIdx.coerceIn(0, (loaded.parseResult.chapters.size - 1).coerceAtLeast(0))
         isLoadingBook = false
     }
 
@@ -466,21 +472,55 @@ fun TxtReaderScreen(
             }
 
             if (isLoadingBook) {
-                // Clean paper surface while async disk read completes (~15-40ms) — zero main-thread hitch!
-                Box(
-                    contentAlignment = Alignment.Center,
+                // Minimalist HyperOS breathing placeholder while deferred async book load runs (zero jank!)
+                val pulseTransition = rememberInfiniteTransition(label = "bookLoadPulse")
+                val pulseAlpha by pulseTransition.animateFloat(
+                    initialValue = 0.35f,
+                    targetValue = 0.85f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(700),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "bookLoadAlpha",
+                )
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
                     modifier = Modifier
                         .fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.safeDrawing),
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = 36.dp),
                 ) {
                     Text(
                         text = book.name,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = palette.secondaryText.copy(alpha = 0.7f),
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textColor.copy(alpha = 0.85f),
+                        textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(horizontal = 32.dp),
+                    )
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(92.dp)
+                            .height(3.5.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(palette.secondaryText.copy(alpha = 0.22f)),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.55f)
+                                .fillMaxHeight()
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(MiuixTheme.colorScheme.primary.copy(alpha = pulseAlpha)),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "正在加载章节排版…",
+                        fontSize = 12.sp,
+                        color = palette.secondaryText.copy(alpha = pulseAlpha),
                     )
                 }
             } else if (settings.transitionMode == ReaderTransitionMode.SCROLL) {

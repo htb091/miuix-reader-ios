@@ -219,15 +219,15 @@ object HyperOsMotion {
         stiffness = 520f,
     )
 
-    // Folme arcBounds / arcPosition springs ported directly from Miuix GlassMotion
+    // Subtle Miuix GlassDropdownPopup Folme springs (critically cushioned — zero exaggerated bounce!)
     fun <T> glassPopupSize(entering: Boolean) = spring<T>(
-        dampingRatio = 0.80f,
-        stiffness = if (entering) 322f else 816f,
+        dampingRatio = 0.92f,
+        stiffness = if (entering) 340f else 760f,
     )
 
     fun <T> glassPopupPosition(entering: Boolean) = spring<T>(
-        dampingRatio = 0.80f,
-        stiffness = if (entering) 816f else 322f,
+        dampingRatio = 0.93f,
+        stiffness = if (entering) 760f else 340f,
     )
 }
 

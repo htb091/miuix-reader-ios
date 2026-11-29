@@ -4,21 +4,31 @@ package io.miuixreader.platform
 
 import io.miuixreader.model.BookFormat
 import kotlinx.cinterop.ExperimentalForeignApi
+import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.usePinned
 import platform.CoreFoundation.CFStringConvertEncodingToNSStringEncoding
 import platform.Foundation.NSData
 import platform.Foundation.NSDate
 import platform.Foundation.NSDocumentDirectory
 import platform.Foundation.NSFileManager
+import platform.Foundation.NSHTTPURLResponse
 import platform.Foundation.NSISOLatin1StringEncoding
+import platform.Foundation.NSMutableURLRequest
 import platform.Foundation.NSString
 import platform.Foundation.NSURL
+import platform.Foundation.NSURLSession
 import platform.Foundation.NSUTF16StringEncoding
 import platform.Foundation.NSUTF8StringEncoding
 import platform.Foundation.NSUserDefaults
 import platform.Foundation.NSUserDomainMask
 import platform.Foundation.create
+import platform.Foundation.dataTaskWithRequest
 import platform.Foundation.dataWithContentsOfFile
+import platform.Foundation.setHTTPBody
+import platform.Foundation.setHTTPMethod
+import platform.Foundation.setValue
 import platform.Foundation.timeIntervalSince1970
+import platform.Foundation.writeToFile
 import platform.UIKit.UIApplication
 import platform.UIKit.UIDocumentPickerDelegateProtocol
 import platform.UIKit.UIDocumentPickerViewController
@@ -33,6 +43,7 @@ import platform.UniformTypeIdentifiers.UTTypePlainText
 import platform.darwin.NSObject
 import platform.darwin.dispatch_async
 import platform.darwin.dispatch_get_main_queue
+import platform.posix.memcpy
 
 actual object PlatformBridge {
 
@@ -124,6 +135,29 @@ actual object PlatformBridge {
         return decodeTextData(data)
     }
 
+    actual fun readLocalFileBytes(filePath: String): ByteArray? {
+        val data = NSData.dataWithContentsOfFile(filePath) ?: return null
+        return nsDataToByteArray(data)
+    }
+
+    actual fun writeLocalBookFile(fileName: String, bytes: ByteArray): ImportedBookFile? {
+        val format = detectFormat(fileName) ?: return null
+        val booksDir = ensureBooksDirectory() ?: return null
+        val safeName = fileName.replace("/", "_").replace("\\", "_")
+        val destPath = "$booksDir/$safeName"
+        val nsData = byteArrayToNsData(bytes)
+        val ok = nsData.writeToFile(destPath, atomically = true)
+        return if (ok) {
+            ImportedBookFile(
+                fileName = safeName,
+                filePath = destPath,
+                format = format,
+            )
+        } else {
+            null
+        }
+    }
+
     actual fun deleteLocalFile(filePath: String): Boolean {
         val fm = NSFileManager.defaultManager
         return if (fm.fileExistsAtPath(filePath)) {
@@ -162,6 +196,70 @@ actual object PlatformBridge {
         NSUserDefaults.standardUserDefaults.stringForKey(key)
 
     actual fun currentTimeMillis(): Long = (NSDate().timeIntervalSince1970 * 1000.0).toLong()
+
+    actual fun webDavRequest(
+        method: String,
+        urlString: String,
+        authHeader: String,
+        body: ByteArray?,
+        contentType: String?,
+        extraHeaders: Map<String, String>,
+        onResult: (WebDavHttpResponse) -> Unit,
+    ) {
+        val nsUrl = NSURL.URLWithString(urlString)
+        if (nsUrl == null) {
+            onResult(WebDavHttpResponse(statusCode = -1, errorMessage = "无效的 WebDAV 地址：$urlString"))
+            return
+        }
+        val request = NSMutableURLRequest.requestWithURL(nsUrl)
+        request.setHTTPMethod(method)
+        request.setTimeoutInterval(18.0)
+        if (authHeader.isNotBlank()) {
+            request.setValue(authHeader, forHTTPHeaderField = "Authorization")
+        }
+        if (contentType != null) {
+            request.setValue(contentType, forHTTPHeaderField = "Content-Type")
+        }
+        extraHeaders.forEach { (k, v) ->
+            request.setValue(v, forHTTPHeaderField = k)
+        }
+        if (body != null) {
+            request.setHTTPBody(byteArrayToNsData(body))
+        }
+
+        val task = NSURLSession.sharedSession.dataTaskWithRequest(request) { data, response, error ->
+            if (error != null) {
+                onResult(
+                    WebDavHttpResponse(
+                        statusCode = -1,
+                        errorMessage = error.localizedDescription,
+                    ),
+                )
+                return@dataTaskWithRequest
+            }
+            val code = (response as? NSHTTPURLResponse)?.statusCode?.toInt() ?: -1
+            val bytes = data?.let { nsDataToByteArray(it) }
+            onResult(WebDavHttpResponse(statusCode = code, body = bytes))
+        }
+        task.resume()
+    }
+
+    private fun byteArrayToNsData(bytes: ByteArray): NSData {
+        if (bytes.isEmpty()) return NSData()
+        return bytes.usePinned { pinned ->
+            NSData.create(bytes = pinned.addressOf(0), length = bytes.size.toULong())
+        }
+    }
+
+    private fun nsDataToByteArray(data: NSData): ByteArray {
+        val len = data.length.toInt()
+        if (len <= 0) return ByteArray(0)
+        val out = ByteArray(len)
+        out.usePinned { pinned ->
+            memcpy(pinned.addressOf(0), data.bytes, len.toULong())
+        }
+        return out
+    }
 
     private fun copyIntoBooksDirectory(sourceUrl: NSURL): ImportedBookFile? {
         val fileName = sourceUrl.lastPathComponent ?: return null

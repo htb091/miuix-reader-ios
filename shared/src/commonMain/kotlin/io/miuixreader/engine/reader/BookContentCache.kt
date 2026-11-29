@@ -1,0 +1,59 @@
+package io.miuixreader.engine.reader
+
+import io.miuixreader.engine.txt.LegadoTxtTocEngine
+import io.miuixreader.model.BookFormat
+import io.miuixreader.model.LocalBook
+import io.miuixreader.platform.PlatformBridge
+
+data class CachedBookContent(
+    val bookId: String,
+    val tocRuleId: Long,
+    val fullText: String,
+    val parseResult: LegadoTxtTocEngine.ParseResult,
+)
+
+/**
+ * Lightweight in-memory LRU cache for preloaded TXT text and parsed Legado chapters.
+ * Keeps recent books 0ms-instant on tap so HyperOS open animations run at locked 60fps.
+ */
+object BookContentCache {
+    private const val MAX_ENTRIES = 3
+    private val entries = LinkedHashMap<String, CachedBookContent>()
+
+    fun get(bookId: String, tocRuleId: Long): CachedBookContent? {
+        val hit = entries[bookId] ?: return null
+        if (hit.tocRuleId != tocRuleId) return null
+        // Refresh LRU order
+        entries.remove(bookId)
+        entries[bookId] = hit
+        return hit
+    }
+
+    fun put(content: CachedBookContent) {
+        entries.remove(content.bookId)
+        entries[content.bookId] = content
+        while (entries.size > MAX_ENTRIES) {
+            val oldestKey = entries.keys.firstOrNull() ?: break
+            entries.remove(oldestKey)
+        }
+    }
+
+    fun loadAndCacheBlocking(book: LocalBook, ruleId: Long = book.tocRuleId): CachedBookContent {
+        get(book.id, ruleId)?.let { return it }
+        val text = when {
+            book.sampleContent != null -> book.sampleContent
+            book.format == BookFormat.TXT && book.filePath != null ->
+                PlatformBridge.readTxtFile(book.filePath)
+                    ?: "无法解码该 TXT 文件，请确认文件存在且编码受支持。"
+            else ->
+                "当前文件格式为 ${book.format.badge}。\n\nM3 阶段将接入开源引擎 Readium Swift Toolkit 原生渲染 EPUB / PDF。"
+        }
+        val parsed = LegadoTxtTocEngine.splitChapters(text, preferredRuleId = ruleId)
+        return CachedBookContent(
+            bookId = book.id,
+            tocRuleId = ruleId,
+            fullText = text,
+            parseResult = parsed,
+        ).also { put(it) }
+    }
+}

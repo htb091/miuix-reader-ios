@@ -10,7 +10,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -49,11 +49,10 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
-import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.TileMode
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -64,6 +63,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.lerp
+import io.miuixreader.engine.reader.BookContentCache
+import io.miuixreader.engine.sync.SingleSyncResult
+import io.miuixreader.engine.sync.WebDavSyncEngine
+import io.miuixreader.engine.sync.toWebDavConfig
+import io.miuixreader.model.BookFormat
 import io.miuixreader.model.LegadoBookProgress
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.ImportedBookFile
@@ -83,14 +87,21 @@ import io.miuixreader.ui.screens.StatsScreen
 import io.miuixreader.ui.screens.TxtReaderScreen
 import io.miuixreader.ui.theme.MiuixReaderTheme
 import io.miuixreader.ui.theme.ReaderSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.blur.BlendColorEntry
+import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
+import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 private const val PREF_KEY_SETTINGS = "miuix_reader_settings_v2"
@@ -189,37 +200,126 @@ fun MiuixReaderApp() {
     // HyperOS / Miuix nonlinear book open/close animation state
     var targetOpenBookId by remember { mutableStateOf<String?>(null) }
     var presentedBookId by remember { mutableStateOf<String?>(null) }
+    var isOpeningAnim by remember { mutableStateOf(false) }
     var launchCoverRect by remember { mutableStateOf<Rect?>(null) }
     val bookOpenAnim = remember { Animatable(0f) }
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var webDavStatusSummary by remember { mutableStateOf<String?>(null) }
+    var isWebDavSyncing by remember { mutableStateOf(false) }
+
+    val appScope = rememberCoroutineScope()
+
+    fun applyRemoteProgress(bookId: String, remote: LegadoBookProgress) {
+        val nextMap = progressMap + (bookId to remote)
+        progressMap = nextMap
+        savePersistedProgressMap(nextMap)
+        books = books.map { item ->
+            if (item.id == bookId) {
+                item.copy(
+                    durChapterIndex = remote.durChapterIndex,
+                    durChapterPos = remote.durChapterPos,
+                    durChapterTitle = remote.durChapterTitle ?: item.durChapterTitle,
+                    durChapterTime = remote.durChapterTime,
+                    syncedFromWebDav = true,
+                )
+            } else {
+                item
+            }
+        }
+    }
+
+    fun triggerSingleBookWebDavSync(book: LocalBook, silent: Boolean = false) {
+        val cfg = settings.toWebDavConfig()
+        if (!cfg.isConfigured) {
+            if (!silent) statusMessage = "请先在「设置 -> WebDAV」填写服务器、账号与应用密码"
+            return
+        }
+        appScope.launch {
+            if (!silent) statusMessage = "正在同步《${book.name}》进度…"
+            when (val res = WebDavSyncEngine.syncBookProgress(cfg, book)) {
+                is SingleSyncResult.Pulled -> {
+                    applyRemoteProgress(book.id, res.progress)
+                    if (!silent) statusMessage = "已拉取云端最新进度：${res.progress.durChapterTitle ?: "第 ${res.progress.durChapterIndex + 1} 章"}"
+                }
+
+                is SingleSyncResult.Pushed -> {
+                    if (!silent) statusMessage = "已上传进度至云端：${book.name}"
+                }
+
+                SingleSyncResult.UpToDate -> {
+                    if (!silent) statusMessage = "云端与本地进度已一致：${book.name}"
+                }
+
+                is SingleSyncResult.Error -> {
+                    if (!silent) statusMessage = res.message
+                }
+            }
+        }
+    }
+
+    // Idle background preload of the top 2 most recently read TXT books so opening feels 0ms-instant!
+    LaunchedEffect(books, presentedBookId) {
+        if (presentedBookId != null) return@LaunchedEffect
+        delay(450)
+        val candidates = books
+            .filter { it.format == BookFormat.TXT && it.filePath != null }
+            .sortedByDescending { if (it.isPinned) Long.MAX_VALUE else it.durChapterTime }
+            .take(2)
+        withContext(Dispatchers.Default) {
+            for (candidate in candidates) {
+                if (BookContentCache.get(candidate.id, candidate.tocRuleId) == null) {
+                    runCatching { BookContentCache.loadAndCacheBlocking(candidate, candidate.tocRuleId) }
+                }
+            }
+        }
+    }
 
     LaunchedEffect(targetOpenBookId) {
         if (targetOpenBookId != null) {
-            presentedBookId = targetOpenBookId
+            val openingId = targetOpenBookId
+            presentedBookId = openingId
+            isOpeningAnim = true
             bookOpenAnim.snapTo(0f)
             // Yield 1 frame so Reader mounts cleanly at p=0f before the Folme spring starts!
             withFrameNanos {}
             bookOpenAnim.animateTo(
                 targetValue = 1f,
                 animationSpec = spring(
-                    dampingRatio = 0.85f,
-                    stiffness = 240f,
+                    dampingRatio = 0.88f,
+                    stiffness = 220f,
                     visibilityThreshold = 0.0005f,
                 ),
             )
+            isOpeningAnim = false
+
+            // Optional non-blocking WebDAV auto-sync on book open
+            if (settings.webDavAutoSyncProgress && settings.toWebDavConfig().isConfigured) {
+                books.firstOrNull { it.id == openingId }?.let { b ->
+                    triggerSingleBookWebDavSync(b, silent = true)
+                }
+            }
         } else if (presentedBookId != null) {
-            // Authentic Miuix underdamped Folme spring: glides back smoothly with slight overshoot & rebound!
+            val closingId = presentedBookId
+            isOpeningAnim = false
+            // Dignified, silky Miuix close glide (~480ms): critically cushioned without fussy bouncing!
             bookOpenAnim.animateTo(
                 targetValue = 0f,
                 animationSpec = spring(
-                    dampingRatio = 0.70f,
-                    stiffness = 275f,
+                    dampingRatio = 0.86f,
+                    stiffness = 175f,
                     visibilityThreshold = 0.0005f,
                 ),
             )
             presentedBookId = null
+
+            // Optional non-blocking WebDAV auto-sync on book close
+            if (settings.webDavAutoSyncProgress && settings.toWebDavConfig().isConfigured) {
+                books.firstOrNull { it.id == closingId }?.let { b ->
+                    triggerSingleBookWebDavSync(b, silent = true)
+                }
+            }
         }
     }
 
@@ -337,32 +437,22 @@ fun MiuixReaderApp() {
                     }
                     val sharedBackdrop = rememberLayerBackdrop()
 
-                    // Layer 1: Home (Bookshelf / Stats / Settings) with HyperOS launcher recede + blur
+                    // Layer 1: Home (Bookshelf / Stats / Settings) — crisp GPU scale recede, ZERO full-res BlurEffect!
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
                                 val p = bookOpenAnim.value.coerceIn(0f, 1f)
                                 if (p > 0.001f && p < 0.998f) {
-                                    val bgScale = lerp(1.0f, 0.91f, p)
+                                    val bgScale = lerp(1.0f, 0.92f, p)
                                     scaleX = bgScale
                                     scaleY = bgScale
                                     alpha = 1f
-                                    if (settings.enableSoftGlowBlur) {
-                                        val blurPx = (p * 12f * this.density).coerceAtLeast(0f)
-                                        renderEffect = if (blurPx > 0.5f) {
-                                            BlurEffect(blurPx, blurPx, TileMode.Clamp)
-                                        } else {
-                                            null
-                                        }
-                                    }
                                 } else if (p >= 0.998f) {
-                                    renderEffect = null
                                     alpha = 0f
                                 } else {
                                     scaleX = 1f
                                     scaleY = 1f
-                                    renderEffect = null
                                     alpha = 1f
                                 }
                             },
@@ -391,7 +481,6 @@ fun MiuixReaderApp() {
                                         blurEnabled = settings.enableSoftGlowBlur,
                                         statusMessage = statusMessage,
                                         sharedBackdrop = sharedBackdrop,
-                                        // Hide the original cover slot while the flying book is open or animating back!
                                         hiddenBookId = presentedBookId,
                                         onToggleLayout = {
                                             updateSettings(settings.copy(gridLayout = !settings.gridLayout))
@@ -421,8 +510,22 @@ fun MiuixReaderApp() {
                                             statusMessage = if (book.isFavorite) "已取消收藏：${book.name}" else "已加入收藏：${book.name}"
                                         },
                                         onSyncBookWebDav = { book ->
-                                            val remoteFile = book.toLegadoProgress().remoteFileName()
-                                            statusMessage = "WebDAV 同步接口已就绪 ($remoteFile)，将在 M4 实装"
+                                            triggerSingleBookWebDavSync(book, silent = false)
+                                        },
+                                        onUploadBookWebDav = { book ->
+                                            val cfg = settings.toWebDavConfig()
+                                            if (!cfg.isConfigured) {
+                                                statusMessage = "请先在「设置 -> WebDAV」配置账号密码"
+                                            } else {
+                                                appScope.launch {
+                                                    statusMessage = "正在上传《${book.name}》至云端 books/…"
+                                                    val res = WebDavSyncEngine.uploadLocalBook(cfg, book)
+                                                    statusMessage = res.fold(
+                                                        onSuccess = { it },
+                                                        onFailure = { it.message ?: "上传失败" },
+                                                    )
+                                                }
+                                            }
                                         },
                                         onDeleteBook = { book ->
                                             deleteBook(book)
@@ -440,7 +543,34 @@ fun MiuixReaderApp() {
                                         settings = settings,
                                         isLandscape16x9 = isLandscape16x9,
                                         sharedBackdrop = sharedBackdrop,
+                                        webDavStatusSummary = webDavStatusSummary,
+                                        isWebDavSyncing = isWebDavSyncing,
                                         onUpdateSettings = { updateSettings(it) },
+                                        onSyncAllWebDav = {
+                                            val cfg = settings.toWebDavConfig()
+                                            if (!cfg.isConfigured) {
+                                                webDavStatusSummary = "请先点击上方完成 WebDAV 账号配置"
+                                                return@SettingsScreen
+                                            }
+                                            isWebDavSyncing = true
+                                            webDavStatusSummary = "正在双向同步 ${books.size} 本书籍进度…"
+                                            appScope.launch {
+                                                val summary = WebDavSyncEngine.syncAllBooks(cfg, books)
+                                                summary.pulled.forEach { (bookId, prog) ->
+                                                    applyRemoteProgress(bookId, prog)
+                                                }
+                                                isWebDavSyncing = false
+                                                webDavStatusSummary = if (summary.errorMessage != null && summary.pulled.isEmpty() && summary.pushedCount == 0) {
+                                                    summary.errorMessage
+                                                } else {
+                                                    "同步完成：拉取 ${summary.pulled.size} 本 · 上传 ${summary.pushedCount} 本 · 已最新 ${summary.upToDateCount} 本"
+                                                }
+                                            }
+                                        },
+                                        onRemoteBookDownloaded = { imported ->
+                                            mergeImportedFiles(listOf(imported))
+                                            statusMessage = "已从 WebDAV 下载：${imported.fileName}"
+                                        },
                                         onRescanSandbox = {
                                             val scanned = PlatformBridge.scanSandboxBooks()
                                             mergeImportedFiles(scanned)
@@ -482,7 +612,7 @@ fun MiuixReaderApp() {
                         }
                     }
 
-                    // Layer 2 & 3: Depth Scrim + HyperOS Nonlinear Mask Reader + Flying Book Cover Rebound
+                    // Layer 2 & 3: HyperOS 3 Downsampled Backdrop Blur Scrim + Smooth Non-Ghosting Book Mask
                     if (presentedBook != null) {
                         val clipPathObj = remember { Path() }
                         val fallbackW = rootWidthPx * 0.28f
@@ -493,42 +623,64 @@ fun MiuixReaderApp() {
                             right = (rootWidthPx + fallbackW) / 2f,
                             bottom = (rootHeightPx + fallbackH) / 2f,
                         )
+                        val isClosing = targetOpenBookId == null
+                        val showTransitionBackdrop by remember {
+                            derivedStateOf { bookOpenAnim.value in 0.005f..0.995f }
+                        }
+                        val showCoverOverlay by remember {
+                            derivedStateOf { bookOpenAnim.value < 0.84f }
+                        }
 
-                        // Depth scrim between receding Bookshelf and launching Reader
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    val p = bookOpenAnim.value.coerceIn(0f, 1f)
-                                    alpha = if (p < 0.998f) p * 0.34f else 0f
-                                }
-                                .background(Color.Black),
-                        )
+                        // HyperOS 3 1/8x Downsampled Pyramid Background Blur (64x fewer pixels than full-res BlurEffect!)
+                        if (showTransitionBackdrop) {
+                            val scrimColors = BlurDefaults.blurColors(
+                                blendColors = listOf(BlendColorEntry(Color.Black.copy(alpha = 0.28f))),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        alpha = bookOpenAnim.value.coerceIn(0f, 1f)
+                                    }
+                                    .then(
+                                        if (settings.enableSoftGlowBlur) {
+                                            Modifier.textureBlur(
+                                                backdrop = sharedBackdrop,
+                                                shape = RectangleShape,
+                                                blurRadius = 24f,
+                                                colors = scrimColors,
+                                            )
+                                        } else {
+                                            Modifier.background(Color.Black.copy(alpha = 0.34f))
+                                        },
+                                    ),
+                            )
+                        }
 
-                        // Reader with HyperOS Nonlinear Mask Reveal & Close Rebound
+                        // Reader with HyperOS Nonlinear Mask & Clean Early Content Fade-Out (ZERO miniature text ghosting!)
+                        val paperBg = settings.palette.background
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .drawWithContent {
                                     val rawP = bookOpenAnim.value
                                     val clampedP = rawP.coerceIn(0f, 1f)
-                                    if (clampedP >= 0.998f && targetOpenBookId != null) {
+                                    if (clampedP >= 0.998f && !isClosing) {
                                         drawContent()
                                         return@drawWithContent
                                     }
 
-                                    // Allow natural negative spring overshoot on landing (compresses ~4% then rebounds to 1.0x!)
-                                    val overshootScale = if (rawP < 0f) {
-                                        (1f + rawP * 1.15f).coerceIn(0.92f, 1f)
+                                    // Gentle single-cushion settle (max ~1.8% compression, zero jittery bounce!)
+                                    val settleScale = if (rawP < 0f) {
+                                        (1f + rawP * 0.55f).coerceIn(0.975f, 1f)
                                     } else {
                                         1f
                                     }
                                     val posP = HyperOsMotion.AppLaunchPosEasing.transform(clampedP)
-                                    val curW = lerp(startRect.width.coerceAtLeast(48f), size.width, clampedP) * overshootScale
-                                    val curH = lerp(startRect.height.coerceAtLeast(64f), size.height, clampedP) * overshootScale
+                                    val curW = lerp(startRect.width.coerceAtLeast(48f), size.width, clampedP) * settleScale
+                                    val curH = lerp(startRect.height.coerceAtLeast(64f), size.height, clampedP) * settleScale
                                     val curCx = lerp(startRect.center.x, size.width / 2f, posP)
-                                    val curCy = lerp(startRect.center.y, size.height / 2f, posP) -
-                                        (if (rawP < 0f) rawP * 34f else 0f)
+                                    val curCy = lerp(startRect.center.y, size.height / 2f, posP)
                                     val curLeft = curCx - curW / 2f
                                     val curTop = curCy - curH / 2f
                                     val curCorner = lerp(13.dp.toPx(), 0f, clampedP)
@@ -545,59 +697,76 @@ fun MiuixReaderApp() {
                                     )
 
                                     clipPath(clipPathObj) {
-                                        val sx = (curW / size.width.coerceAtLeast(1f)).coerceAtLeast(0.05f)
-                                        val sy = (curH / size.height.coerceAtLeast(1f)).coerceAtLeast(0.05f)
-                                        withTransform({
-                                            translate(left = curLeft, top = curTop)
-                                            scale(scaleX = sx, scaleY = sy, pivot = Offset.Zero)
-                                        }) {
-                                            this@drawWithContent.drawContent()
+                                        // Solid paper foundation prevents any background bleed during crossfade
+                                        drawRect(color = paperBg)
+                                        // During close, skip drawing scaled miniature text once cover is fully solid!
+                                        if (!isClosing || clampedP > 0.34f) {
+                                            val sx = (curW / size.width.coerceAtLeast(1f)).coerceAtLeast(0.05f)
+                                            val sy = (curH / size.height.coerceAtLeast(1f)).coerceAtLeast(0.05f)
+                                            withTransform({
+                                                translate(left = curLeft, top = curTop)
+                                                scale(scaleX = sx, scaleY = sy, pivot = Offset.Zero)
+                                            }) {
+                                                this@drawWithContent.drawContent()
+                                            }
                                         }
                                     }
                                 },
                         ) {
-                            TxtReaderScreen(
-                                book = presentedBook,
-                                settings = settings,
-                                isLandscape16x9 = isLandscape16x9,
-                                onUpdateSettings = { updateSettings(it) },
-                                onProgressChanged = { chIdx, charOffset, chTitle, total ->
-                                    val now = PlatformBridge.currentTimeMillis()
-                                    val updatedProgress = LegadoBookProgress(
-                                        name = presentedBook.name,
-                                        author = presentedBook.author,
-                                        durChapterIndex = chIdx,
-                                        durChapterPos = charOffset,
-                                        durChapterTime = now,
-                                        durChapterTitle = chTitle,
-                                    )
-                                    val nextMap = progressMap + (presentedBook.id to updatedProgress)
-                                    progressMap = nextMap
-                                    savePersistedProgressMap(nextMap)
-
-                                    books = books.map { item ->
-                                        if (item.id == presentedBook.id) {
-                                            item.copy(
-                                                durChapterIndex = chIdx,
-                                                durChapterPos = charOffset,
-                                                durChapterTitle = chTitle,
-                                                totalChapters = total,
-                                                durChapterTime = now,
-                                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        val p = bookOpenAnim.value.coerceIn(0f, 1f)
+                                        alpha = if (isClosing) {
+                                            // Fade book text out early (1.0 -> 0.0 over p=0.78..0.36) so ZERO miniature text ghosting!
+                                            ((p - 0.36f) / 0.42f).coerceIn(0f, 1f)
                                         } else {
-                                            item
+                                            // Fade book text cleanly in as cover unfolds
+                                            ((p - 0.12f) / 0.36f).coerceIn(0f, 1f)
                                         }
-                                    }
-                                },
-                                onBack = { targetOpenBookId = null },
-                            )
+                                    },
+                            ) {
+                                TxtReaderScreen(
+                                    book = presentedBook,
+                                    settings = settings,
+                                    isLandscape16x9 = isLandscape16x9,
+                                    deferLoading = isOpeningAnim,
+                                    onUpdateSettings = { updateSettings(it) },
+                                    onProgressChanged = { chIdx, charOffset, chTitle, total ->
+                                        val now = PlatformBridge.currentTimeMillis()
+                                        val updatedProgress = LegadoBookProgress(
+                                            name = presentedBook.name,
+                                            author = presentedBook.author,
+                                            durChapterIndex = chIdx,
+                                            durChapterPos = charOffset,
+                                            durChapterTime = now,
+                                            durChapterTitle = chTitle,
+                                        )
+                                        val nextMap = progressMap + (presentedBook.id to updatedProgress)
+                                        progressMap = nextMap
+                                        savePersistedProgressMap(nextMap)
+
+                                        books = books.map { item ->
+                                            if (item.id == presentedBook.id) {
+                                                item.copy(
+                                                    durChapterIndex = chIdx,
+                                                    durChapterPos = charOffset,
+                                                    durChapterTitle = chTitle,
+                                                    totalChapters = total,
+                                                    durChapterTime = now,
+                                                )
+                                            } else {
+                                                item
+                                            }
+                                        }
+                                    },
+                                    onBack = { targetOpenBookId = null },
+                                )
+                            }
                         }
 
-                        // Authentic styled Flying Book Cover crossfading seamlessly out on open & back in on close!
-                        // Uses derivedStateOf so MiuixReaderApp NEVER recomposes per animation frame (locked 60fps)!
-                        val showCoverOverlay by remember {
-                            derivedStateOf { bookOpenAnim.value < 0.56f }
-                        }
+                        // Solid Matte Flying Book Cover: takes over cleanly to 100% opaque by p=0.44 on close!
                         if (showCoverOverlay) {
                             val startWidthDp = with(density) { startRect.width.coerceAtLeast(48f).toDp() }
                             val startHeightDp = with(density) { startRect.height.coerceAtLeast(64f).toDp() }
@@ -608,24 +777,27 @@ fun MiuixReaderApp() {
                                     .graphicsLayer {
                                         val rawP = bookOpenAnim.value
                                         val clampedP = rawP.coerceIn(0f, 1f)
-                                        val overshootScale = if (rawP < 0f) {
-                                            (1f + rawP * 1.15f).coerceIn(0.92f, 1f)
+                                        val settleScale = if (rawP < 0f) {
+                                            (1f + rawP * 0.55f).coerceIn(0.975f, 1f)
                                         } else {
                                             1f
                                         }
                                         val posP = HyperOsMotion.AppLaunchPosEasing.transform(clampedP)
-                                        val curW = lerp(startRect.width.coerceAtLeast(48f), rootWidthPx, clampedP) * overshootScale
-                                        val curH = lerp(startRect.height.coerceAtLeast(64f), rootHeightPx, clampedP) * overshootScale
+                                        val curW = lerp(startRect.width.coerceAtLeast(48f), rootWidthPx, clampedP) * settleScale
+                                        val curH = lerp(startRect.height.coerceAtLeast(64f), rootHeightPx, clampedP) * settleScale
                                         val curCx = lerp(startRect.center.x, rootWidthPx / 2f, posP)
-                                        val curCy = lerp(startRect.center.y, rootHeightPx / 2f, posP) -
-                                            (if (rawP < 0f) rawP * 34f else 0f)
+                                        val curCy = lerp(startRect.center.y, rootHeightPx / 2f, posP)
                                         transformOrigin = TransformOrigin(0f, 0f)
                                         translationX = curCx - curW / 2f
                                         translationY = curCy - curH / 2f
                                         scaleX = curW / startRect.width.coerceAtLeast(48f)
                                         scaleY = curH / startRect.height.coerceAtLeast(64f)
-                                        // Fully opaque at cover slot (p<=0), smooth dissolve into book page by p=0.46
-                                        alpha = ((0.46f - clampedP) / 0.46f).coerceIn(0f, 1f)
+                                        alpha = if (isClosing) {
+                                            // Reaches 100% SOLID opaque by p=0.44 so second half of glide is pure clean cover!
+                                            ((0.80f - clampedP) / 0.36f).coerceIn(0f, 1f)
+                                        } else {
+                                            ((0.40f - clampedP) / 0.40f).coerceIn(0f, 1f)
+                                        }
                                     },
                             )
                         }
@@ -637,8 +809,7 @@ fun MiuixReaderApp() {
 }
 
 /**
- * Replica of the Bookshelf cover card used as the flying shared element during HyperOS open/close
- * so the book cover itself morphs seamlessly into the reading page and rebounds back into its slot.
+ * Clean matte Bookshelf cover replica (no top highlight border) used during HyperOS open/close.
  */
 @Composable
 private fun FlyingBookCoverCard(
@@ -654,17 +825,10 @@ private fun FlyingBookCoverCard(
                 Brush.linearGradient(
                     listOf(
                         baseTint,
-                        baseTint.copy(alpha = 0.86f),
-                        baseTint.copy(alpha = 0.72f),
+                        baseTint.copy(alpha = 0.88f),
+                        baseTint.copy(alpha = 0.76f),
                     ),
                 ),
-            )
-            .border(
-                width = 0.75.dp,
-                brush = Brush.verticalGradient(
-                    listOf(Color.White.copy(alpha = 0.36f), Color.Transparent),
-                ),
-                shape = coverShape,
             )
             .padding(8.dp),
     ) {

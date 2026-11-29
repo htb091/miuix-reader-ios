@@ -102,6 +102,9 @@ data class ReaderSettings(
     val warmGlowOverlayAlpha: Float = 0f,
     val palette: ReadingPalette = ReadingPalette.WARM_SEPIA,
     val webDavServerUrl: String = "https://dav.jianguoyun.com/dav/",
+    val webDavSubDir: String = "legado",
+    val webDavAccount: String = "",
+    val webDavPassword: String = "",
     val webDavAutoSyncProgress: Boolean = false,
 )
 
