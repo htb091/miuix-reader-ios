@@ -1402,14 +1402,14 @@ fun MiuixReaderApp() {
                                                     statusMessage = "当前书源未提供封面地址，可尝试「搜索在线封面」或从相册自选"
                                                 } else {
                                                     val bytes = BookCoverCache.downloadRemoteCoverBytes(
-                                                        rawUrl = targetCoverUrl,
+                                                        url = targetCoverUrl,
                                                         referer = book.originSourceUrl,
                                                     )
                                                     val decoded = if (bytes != null) {
                                                         BookCoverCache.setCustomCoverBytes(book.id, bytes)
                                                     } else {
                                                         BookCoverCache.loadRemoteCover(
-                                                            rawUrl = targetCoverUrl,
+                                                            url = targetCoverUrl,
                                                             referer = book.originSourceUrl,
                                                             forceRetry = true,
                                                         )

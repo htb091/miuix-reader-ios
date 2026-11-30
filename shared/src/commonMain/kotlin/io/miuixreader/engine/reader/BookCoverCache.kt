@@ -43,7 +43,7 @@ object BookCoverCache {
 
     fun getBitmap(bookId: String): ImageBitmap? = cache[bookId]
 
-    private fun normalizeCoverUrl(url: String?): String? {
+    fun normalizeCoverUrl(url: String?): String? {
         val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         return when {
             raw.startsWith("//") -> "https:$raw"
