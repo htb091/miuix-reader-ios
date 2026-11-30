@@ -338,14 +338,14 @@ fun SettingsScreen(
                     )
                     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                         Text(
-                            text = "Miuix Reader · iOS 16 (v1.2.0 在线书源引擎 S1)",
+                            text = "Miuix Reader · iOS 16 (v1.3.0 S2 JavaScriptCore 书源版)",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.onSurface,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "支持 TXT / EPUB 2&3 / Apple PDFKit 本地阅读、Legado 在线书源引擎（CSS / JSONPath / XPath / 正则 + 章节预缓存）与安卓 Legado WebDAV 备份及进度互通。",
+                            text = "全格式支持 TXT / EPUB 2&3 / Apple PDFKit，内置 Apple JavaScriptCore 原生 Legado JS 书源运行时与备份在线书原地直连。",
                             fontSize = 12.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
@@ -906,7 +906,7 @@ fun SettingsScreen(
                                                 restoringName = null
                                                 res.fold(
                                                     onSuccess = { loaded ->
-                                                        val summary = onAndroidBackupRestored(loaded, false)
+                                                        val summary = onAndroidBackupRestored(loaded, true)
                                                         backupStatus = summary
                                                         restoredPayload = loaded
                                                     },

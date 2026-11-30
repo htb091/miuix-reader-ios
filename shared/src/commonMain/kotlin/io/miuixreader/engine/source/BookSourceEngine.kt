@@ -5,12 +5,14 @@ import io.miuixreader.model.OnlineChapter
 import io.miuixreader.model.OnlineSearchBook
 import io.miuixreader.platform.HttpTextResponse
 import io.miuixreader.platform.PlatformBridge
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlin.coroutines.resume
@@ -114,17 +116,20 @@ object BookSourceEngine {
         val query = keyword.trim()
         if (query.isEmpty()) return@coroutineScope emptyList()
 
+        // S2: Both pure-rule AND JavaScriptCore JS book sources are now searchable!
         val searchable = sources.filter {
-            it.enabled && it.isTextSource && !it.searchUrl.isNullOrBlank() && !it.usesJsScripting
+            it.enabled && it.isTextSource && !it.searchUrl.isNullOrBlank()
         }.take(45)
 
         val semaphore = Semaphore(6)
         val jobs = searchable.map { source ->
-            async {
+            async(Dispatchers.Default) {
                 semaphore.withPermit {
                     val found = searchSingleSource(source, query)
                     if (found.isNotEmpty()) {
-                        onBatchResult(found)
+                        withContext(Dispatchers.Main) {
+                            onBatchResult(found)
+                        }
                     }
                     found
                 }
@@ -137,35 +142,36 @@ object BookSourceEngine {
         source: LegadoBookSource,
         keyword: String,
         page: Int = 1,
-    ): List<OnlineSearchBook> {
-        val searchUrlRule = source.searchUrl ?: return emptyList()
-        val ruleSearch = source.ruleSearch ?: return emptyList()
+    ): List<OnlineSearchBook> = withContext(Dispatchers.Default) {
+        val searchUrlRule = source.searchUrl ?: return@withContext emptyList()
+        val ruleSearch = source.ruleSearch ?: return@withContext emptyList()
         val req = AnalyzeUrl.buildRequest(
             ruleUrl = searchUrlRule,
             baseUrl = source.bookSourceUrl,
             sourceHeaderJson = source.header,
             key = keyword,
             page = page,
-        ) ?: return emptyList()
+            sourceUrl = source.bookSourceUrl,
+        ) ?: return@withContext emptyList()
 
         val resp = fetch(req, timeoutSec = 10.0)
-        if (resp.statusCode !in 200..299 || resp.bodyText.isBlank()) return emptyList()
+        if (resp.statusCode !in 200..299 || resp.bodyText.isBlank()) return@withContext emptyList()
 
         val base = resp.finalUrl.ifBlank { req.url }
         val root = AnalyzeRule.parseRoot(resp.bodyText)
-        val items = AnalyzeRule.getElements(root, ruleSearch.bookList)
+        val items = AnalyzeRule.getElements(root, ruleSearch.bookList, base, source.bookSourceUrl)
 
         val out = mutableListOf<OnlineSearchBook>()
         for (item in items.take(25)) {
-            val name = AnalyzeRule.getString(item, ruleSearch.name, base)
+            val name = AnalyzeRule.getString(item, ruleSearch.name, base, sourceUrl = source.bookSourceUrl)
             if (name.isBlank()) continue
-            val bookUrl = AnalyzeRule.getString(item, ruleSearch.bookUrl, base, isUrl = true)
+            val bookUrl = AnalyzeRule.getString(item, ruleSearch.bookUrl, base, isUrl = true, sourceUrl = source.bookSourceUrl)
                 .ifBlank { base }
-            val author = AnalyzeRule.getString(item, ruleSearch.author, base)
-            val kind = AnalyzeRule.getString(item, ruleSearch.kind, base)
-            val lastChapter = AnalyzeRule.getString(item, ruleSearch.lastChapter, base)
-            val intro = AnalyzeRule.getString(item, ruleSearch.intro, base, preserveLineBreaks = true)
-            val cover = AnalyzeRule.getString(item, ruleSearch.coverUrl, base, isUrl = true)
+            val author = AnalyzeRule.getString(item, ruleSearch.author, base, sourceUrl = source.bookSourceUrl)
+            val kind = AnalyzeRule.getString(item, ruleSearch.kind, base, sourceUrl = source.bookSourceUrl)
+            val lastChapter = AnalyzeRule.getString(item, ruleSearch.lastChapter, base, sourceUrl = source.bookSourceUrl)
+            val intro = AnalyzeRule.getString(item, ruleSearch.intro, base, preserveLineBreaks = true, sourceUrl = source.bookSourceUrl)
+            val cover = AnalyzeRule.getString(item, ruleSearch.coverUrl, base, isUrl = true, sourceUrl = source.bookSourceUrl)
                 .takeIf { it.isNotBlank() }
 
             out.add(
@@ -182,40 +188,45 @@ object BookSourceEngine {
                 ),
             )
         }
-        return out
+        out
     }
 
     suspend fun fetchBookInfo(
         source: LegadoBookSource,
         book: OnlineSearchBook,
-    ): Result<OnlineSearchBook> {
+    ): Result<OnlineSearchBook> = withContext(Dispatchers.Default) {
         val req = AnalyzeUrl.buildRequest(
             ruleUrl = book.bookUrl,
             baseUrl = source.bookSourceUrl,
             sourceHeaderJson = source.header,
-        ) ?: return Result.success(book)
+            sourceUrl = source.bookSourceUrl,
+        ) ?: return@withContext Result.success(book)
 
         val resp = fetch(req, timeoutSec = 12.0)
-        if (resp.errorMessage != null) return Result.failure(IllegalStateException(resp.errorMessage))
+        if (resp.errorMessage != null) return@withContext Result.failure(IllegalStateException(resp.errorMessage))
         if (resp.statusCode !in 200..299 || resp.bodyText.isBlank()) {
-            return Result.failure(IllegalStateException("获取详情失败 (HTTP ${resp.statusCode})"))
+            return@withContext Result.failure(IllegalStateException("获取详情失败 (HTTP ${resp.statusCode})"))
         }
         val base = resp.finalUrl.ifBlank { req.url }
-        val infoRule = source.ruleBookInfo ?: return Result.success(book.copy(tocUrl = base))
-        val root = AnalyzeRule.parseRoot(resp.bodyText)
+        val infoRule = source.ruleBookInfo ?: return@withContext Result.success(book.copy(tocUrl = base))
+        var root = AnalyzeRule.parseRoot(resp.bodyText)
+        if (!infoRule.init.isNullOrBlank()) {
+            val initOut = AnalyzeRule.getString(root, infoRule.init, base, sourceUrl = source.bookSourceUrl)
+            if (initOut.isNotBlank()) root = AnalyzeRule.parseRoot(initOut)
+        }
 
-        val name = AnalyzeRule.getString(root, infoRule.name, base).ifBlank { book.name }
-        val author = AnalyzeRule.getString(root, infoRule.author, base).ifBlank { book.author }
-        val intro = AnalyzeRule.getString(root, infoRule.intro, base, preserveLineBreaks = true)
+        val name = AnalyzeRule.getString(root, infoRule.name, base, sourceUrl = source.bookSourceUrl).ifBlank { book.name }
+        val author = AnalyzeRule.getString(root, infoRule.author, base, sourceUrl = source.bookSourceUrl).ifBlank { book.author }
+        val intro = AnalyzeRule.getString(root, infoRule.intro, base, preserveLineBreaks = true, sourceUrl = source.bookSourceUrl)
             .ifBlank { book.intro }
-        val kind = AnalyzeRule.getString(root, infoRule.kind, base).ifBlank { book.kind }
-        val lastChapter = AnalyzeRule.getString(root, infoRule.lastChapter, base).ifBlank { book.lastChapter }
-        val coverUrl = AnalyzeRule.getString(root, infoRule.coverUrl, base, isUrl = true)
+        val kind = AnalyzeRule.getString(root, infoRule.kind, base, sourceUrl = source.bookSourceUrl).ifBlank { book.kind }
+        val lastChapter = AnalyzeRule.getString(root, infoRule.lastChapter, base, sourceUrl = source.bookSourceUrl).ifBlank { book.lastChapter }
+        val coverUrl = AnalyzeRule.getString(root, infoRule.coverUrl, base, isUrl = true, sourceUrl = source.bookSourceUrl)
             .takeIf { it.isNotBlank() } ?: book.coverUrl
-        val tocUrl = AnalyzeRule.getString(root, infoRule.tocUrl, base, isUrl = true)
+        val tocUrl = AnalyzeRule.getString(root, infoRule.tocUrl, base, isUrl = true, sourceUrl = source.bookSourceUrl)
             .takeIf { it.isNotBlank() } ?: base
 
-        return Result.success(
+        Result.success(
             book.copy(
                 name = name,
                 author = author,
@@ -233,22 +244,22 @@ object BookSourceEngine {
         bookUrl: String,
         knownTocUrl: String? = null,
         cacheKey: String? = null,
-    ): Result<List<OnlineChapter>> {
+    ): Result<List<OnlineChapter>> = withContext(Dispatchers.Default) {
         val tocRule = source.ruleToc
-            ?: return Result.failure(IllegalStateException("该书源未配置目录规则"))
+            ?: return@withContext Result.failure(IllegalStateException("该书源未配置目录规则"))
 
         // Resolve tocUrl via ruleBookInfo if not known yet
         var currentTocUrl = knownTocUrl?.takeIf { it.isNotBlank() } ?: bookUrl
         var preFetchedBody: HttpTextResponse? = null
 
         if (knownTocUrl.isNullOrBlank() && !source.ruleBookInfo?.tocUrl.isNullOrBlank()) {
-            val infoReq = AnalyzeUrl.buildRequest(bookUrl, source.bookSourceUrl, source.header)
+            val infoReq = AnalyzeUrl.buildRequest(bookUrl, source.bookSourceUrl, source.header, sourceUrl = source.bookSourceUrl)
             if (infoReq != null) {
                 val infoResp = fetch(infoReq, timeoutSec = 12.0)
                 if (infoResp.statusCode in 200..299 && infoResp.bodyText.isNotBlank()) {
                     val base = infoResp.finalUrl.ifBlank { infoReq.url }
                     val root = AnalyzeRule.parseRoot(infoResp.bodyText)
-                    val resolvedToc = AnalyzeRule.getString(root, source.ruleBookInfo?.tocUrl, base, isUrl = true)
+                    val resolvedToc = AnalyzeRule.getString(root, source.ruleBookInfo?.tocUrl, base, isUrl = true, sourceUrl = source.bookSourceUrl)
                     if (resolvedToc.isNotBlank() && resolvedToc != base) {
                         currentTocUrl = resolvedToc
                     } else {
@@ -268,23 +279,23 @@ object BookSourceEngine {
             val resp = if (pageCount == 1 && preFetchedBody != null) {
                 preFetchedBody
             } else {
-                val req = AnalyzeUrl.buildRequest(currentTocUrl, source.bookSourceUrl, source.header)
+                val req = AnalyzeUrl.buildRequest(currentTocUrl, source.bookSourceUrl, source.header, sourceUrl = source.bookSourceUrl)
                     ?: break
                 fetch(req, timeoutSec = 14.0)
             }
             if (resp.statusCode !in 200..299 || resp.bodyText.isBlank()) {
                 if (allChapters.isEmpty()) {
-                    return Result.failure(IllegalStateException(resp.errorMessage ?: "拉取目录失败 (HTTP ${resp.statusCode})"))
+                    return@withContext Result.failure(IllegalStateException(resp.errorMessage ?: "拉取目录失败 (HTTP ${resp.statusCode})"))
                 }
                 break
             }
             val base = resp.finalUrl.ifBlank { currentTocUrl }
             val root = AnalyzeRule.parseRoot(resp.bodyText)
-            val elements = AnalyzeRule.getElements(root, tocRule.chapterList)
+            val elements = AnalyzeRule.getElements(root, tocRule.chapterList, base, source.bookSourceUrl)
 
             for (el in elements) {
-                val chTitle = AnalyzeRule.getString(el, tocRule.chapterName, base)
-                val chUrl = AnalyzeRule.getString(el, tocRule.chapterUrl, base, isUrl = true)
+                val chTitle = AnalyzeRule.getString(el, tocRule.chapterName, base, sourceUrl = source.bookSourceUrl)
+                val chUrl = AnalyzeRule.getString(el, tocRule.chapterUrl, base, isUrl = true, sourceUrl = source.bookSourceUrl)
                 if (chTitle.isBlank() || chUrl.isBlank()) continue
                 if (seenUrls.add("$chTitle|$chUrl")) {
                     allChapters.add(
@@ -298,7 +309,7 @@ object BookSourceEngine {
             }
 
             val nextUrl = tocRule.nextTocUrl?.takeIf { it.isNotBlank() }?.let { nextRule ->
-                AnalyzeRule.getString(root, nextRule, base, isUrl = true)
+                AnalyzeRule.getString(root, nextRule, base, isUrl = true, sourceUrl = source.bookSourceUrl)
             }.orEmpty()
             if (nextUrl.isBlank() || nextUrl == currentTocUrl || nextUrl == base) {
                 break
@@ -307,12 +318,7 @@ object BookSourceEngine {
         }
 
         if (allChapters.isEmpty()) {
-            val hint = if (source.usesJsScripting) {
-                "该书源目录依赖 JS 脚本（将在下一阶段 S2 JavaScriptCore 中支持）"
-            } else {
-                "未能从该书源解析到目录章节，可尝试切换其他书源"
-            }
-            return Result.failure(IllegalStateException(hint))
+            return@withContext Result.failure(IllegalStateException("未能从该书源解析到目录章节，可检查书源有效性或换源重试"))
         }
 
         if (cacheKey != null) {
@@ -320,7 +326,7 @@ object BookSourceEngine {
                 PlatformBridge.saveAppDataFile("cache/$cacheKey/toc.json", sourceJson.encodeToString(allChapters))
             }
         }
-        return Result.success(allChapters)
+        Result.success(allChapters)
     }
 
     fun loadCachedToc(cacheKey: String): List<OnlineChapter>? {
@@ -336,11 +342,11 @@ object BookSourceEngine {
         source: LegadoBookSource,
         chapter: OnlineChapter,
         cacheKey: String,
-    ): Result<String> {
-        loadCachedChapterText(cacheKey, chapter.index)?.let { return Result.success(it) }
+    ): Result<String> = withContext(Dispatchers.Default) {
+        loadCachedChapterText(cacheKey, chapter.index)?.let { return@withContext Result.success(it) }
 
         val contentRule = source.ruleContent
-            ?: return Result.failure(IllegalStateException("该书源未配置正文规则"))
+            ?: return@withContext Result.failure(IllegalStateException("该书源未配置正文规则"))
 
         val pages = mutableListOf<String>()
         var currentUrl = chapter.url
@@ -348,17 +354,17 @@ object BookSourceEngine {
 
         while (currentUrl.isNotBlank() && pageNum < 6) {
             pageNum++
-            val req = AnalyzeUrl.buildRequest(currentUrl, source.bookSourceUrl, source.header) ?: break
+            val req = AnalyzeUrl.buildRequest(currentUrl, source.bookSourceUrl, source.header, sourceUrl = source.bookSourceUrl) ?: break
             val resp = fetch(req, timeoutSec = 14.0)
             if (resp.statusCode !in 200..299 || resp.bodyText.isBlank()) {
                 if (pages.isEmpty()) {
-                    return Result.failure(IllegalStateException(resp.errorMessage ?: "正文加载失败 (HTTP ${resp.statusCode})"))
+                    return@withContext Result.failure(IllegalStateException(resp.errorMessage ?: "正文加载失败 (HTTP ${resp.statusCode})"))
                 }
                 break
             }
             val base = resp.finalUrl.ifBlank { req.url }
             val root = AnalyzeRule.parseRoot(resp.bodyText)
-            var text = AnalyzeRule.getString(root, contentRule.content, base, preserveLineBreaks = true)
+            var text = AnalyzeRule.getString(root, contentRule.content, base, preserveLineBreaks = true, sourceUrl = source.bookSourceUrl)
 
             // Apply optional replaceRegex cleaning rule
             val replaceRule = contentRule.replaceRegex?.trim()
@@ -376,7 +382,7 @@ object BookSourceEngine {
             }
 
             val nextUrl = contentRule.nextContentUrl?.takeIf { it.isNotBlank() }?.let { nextRule ->
-                AnalyzeRule.getString(root, nextRule, base, isUrl = true)
+                AnalyzeRule.getString(root, nextRule, base, isUrl = true, sourceUrl = source.bookSourceUrl)
             }.orEmpty()
             if (nextUrl.isBlank() || nextUrl == currentUrl || nextUrl == base) {
                 break
@@ -391,18 +397,13 @@ object BookSourceEngine {
             .joinToString("\n")
 
         if (combined.isBlank()) {
-            val hint = if (source.usesJsScripting) {
-                "该书源正文依赖 JS 脚本（将在 S2 阶段接入 JavaScriptCore 支持）"
-            } else {
-                "未解析到本章正文，请检查网络或尝试换源"
-            }
-            return Result.failure(IllegalStateException(hint))
+            return@withContext Result.failure(IllegalStateException("未解析到本章正文，请检查网络或尝试换源"))
         }
 
         runCatching {
             PlatformBridge.saveAppDataFile("cache/$cacheKey/ch_${chapter.index}.txt", combined)
         }
-        return Result.success(combined)
+        Result.success(combined)
     }
 
     fun cacheKeyFor(sourceUrl: String, bookUrl: String): String {

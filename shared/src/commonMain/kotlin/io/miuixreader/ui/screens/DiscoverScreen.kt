@@ -74,6 +74,10 @@ fun DiscoverScreen(
     settings: ReaderSettings,
     isLandscape16x9: Boolean,
     sharedBackdrop: LayerBackdrop?,
+    autoSearchKeyword: String? = null,
+    autoSearchToken: Int = 0,
+    bindingCloudBookName: String? = null,
+    onClearBindMode: () -> Unit = {},
     onImportSources: (List<LegadoBookSource>, String) -> Unit,
     onToggleSourceEnabled: (String, Boolean) -> Unit,
     onDeleteSource: (String) -> Unit,
@@ -94,15 +98,16 @@ fun DiscoverScreen(
     var searchResults by remember { mutableStateOf<List<OnlineSearchBook>>(emptyList()) }
     var searchHint by remember { mutableStateOf<String?>(null) }
     var activeSearchJob by remember { mutableStateOf<Job?>(null) }
+    var lastAutoSearchToken by rememberSaveable { mutableStateOf(0) }
 
     var showSourceManager by remember { mutableStateOf(false) }
     var selectedBook by remember { mutableStateOf<OnlineSearchBook?>(null) }
 
     val readySourcesCount = remember(sources) {
-        sources.count { it.enabled && it.isTextSource && !it.searchUrl.isNullOrBlank() && !it.usesJsScripting }
+        sources.count { it.enabled && it.isTextSource && !it.searchUrl.isNullOrBlank() }
     }
     val jsSourcesCount = remember(sources) {
-        sources.count { it.isTextSource && it.usesJsScripting }
+        sources.count { it.enabled && it.isTextSource && it.usesJsScripting }
     }
 
     val collapseFraction by remember {
@@ -112,22 +117,18 @@ fun DiscoverScreen(
         }
     }
 
-    fun triggerSearch() {
-        val q = searchQuery.trim()
+    fun triggerSearch(overrideQuery: String? = null) {
+        val q = (overrideQuery ?: searchQuery).trim()
         if (q.isEmpty()) return
         if (readySourcesCount == 0) {
-            searchHint = if (sources.isEmpty()) {
-                "尚未导入书源，请点击右上角管理按钮从坚果云备份或 JSON 导入"
-            } else {
-                "当前启用的书源均需 JS 脚本（S2 将接入 JavaScriptCore）或未配置搜索地址"
-            }
+            searchHint = "尚未导入或启用书源，请点击右上角管理按钮从坚果云备份一键导入"
             return
         }
         PlatformBridge.hapticLight()
         activeSearchJob?.cancel()
         searchResults = emptyList()
         searching = true
-        searchHint = "正在并行检索 $readySourcesCount 个书源…"
+        searchHint = "正在并行检索 $readySourcesCount 个书源（含 $jsSourcesCount 个 JS 书源）…"
         activeSearchJob = scope.launch {
             val seen = LinkedHashSet<String>()
             val collected = mutableListOf<OnlineSearchBook>()
@@ -151,10 +152,18 @@ fun DiscoverScreen(
             )
             searching = false
             searchHint = if (collected.isEmpty()) {
-                "未搜到《$q》，可换关键词或导入更多纯规则书源"
+                "未搜到《$q》，可换关键词或在书源管理中导入更多书源"
             } else {
                 "搜索完成，共找到 ${collected.size} 条结果（点击任意条目加入书架或在线阅读）"
             }
+        }
+    }
+
+    LaunchedEffect(autoSearchToken, autoSearchKeyword) {
+        if (autoSearchToken > 0 && autoSearchToken != lastAutoSearchToken && !autoSearchKeyword.isNullOrBlank()) {
+            lastAutoSearchToken = autoSearchToken
+            searchQuery = autoSearchKeyword
+            triggerSearch(autoSearchKeyword)
         }
     }
 
@@ -243,6 +252,37 @@ fun DiscoverScreen(
                 }
             }
 
+            // Bind-mode banner when upgrading a cloud placeholder book via source search
+            if (!bindingCloudBookName.isNullOrBlank()) {
+                item(key = "__bind_banner__") {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = "正在为《$bindingCloudBookName》匹配在线书源（选定后自动继承安卓进度）",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFF10B981),
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "取消",
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                modifier = Modifier
+                                    .clickable { onClearBindMode() }
+                                    .padding(start = 10.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
             // Source Quick Status Banner
             item(key = "__source_banner__") {
                 Card(
@@ -264,7 +304,7 @@ fun DiscoverScreen(
                                 text = if (sources.isEmpty()) {
                                     "尚未导入 Legado 书源"
                                 } else {
-                                    "已导入 ${sources.size} 个书源 · S1 规则就绪 $readySourcesCount 个"
+                                    "已导入 ${sources.size} 个书源 · S2 引擎就绪 $readySourcesCount 个（含 JS $jsSourcesCount 个）"
                                 },
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -274,10 +314,8 @@ fun DiscoverScreen(
                             Text(
                                 text = searchHint ?: if (sources.isEmpty()) {
                                     "点击此处或右上角，一键从坚果云安卓备份导入 bookSource.json"
-                                } else if (jsSourcesCount > 0) {
-                                    "另有 $jsSourcesCount 个 JS 脚本书源（S2 接入 JavaScriptCore 后自动解锁）"
                                 } else {
-                                    "支持 CSS / Legado 规则 / JSONPath / XPath 书源与在线章节预缓存"
+                                    "已启用 Apple JavaScriptCore 原生 JS 引擎 + CSS / JSONPath / XPath / 正则解析"
                                 },
                                 fontSize = 11.sp,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -381,7 +419,7 @@ fun DiscoverScreen(
         Box(modifier = Modifier.align(Alignment.TopCenter)) {
             MiuixMorphingTopBar(
                 title = "发现",
-                subtitle = "Legado 在线书源引擎 · S1",
+                subtitle = "Legado 在线书源引擎 · S2 JavaScriptCore",
                 collapseFraction = collapseFraction,
                 isScrolling = listState.isScrollInProgress,
                 backdrop = backdrop,
@@ -737,16 +775,16 @@ fun DiscoverScreen(
                                             modifier = Modifier
                                                 .clip(RoundedCornerShape(5.dp))
                                                 .background(
-                                                    if (src.usesJsScripting) Color(0xFFF59E0B).copy(alpha = 0.16f)
+                                                    if (src.usesJsScripting) Color(0xFF8B5CF6).copy(alpha = 0.16f)
                                                     else MiuixTheme.colorScheme.primary.copy(alpha = 0.14f),
                                                 )
                                                 .padding(horizontal = 5.dp, vertical = 1.dp),
                                         ) {
                                             Text(
-                                                text = if (src.usesJsScripting) "JS(S2)" else "可用",
+                                                text = if (src.usesJsScripting) "JS" else "规则",
                                                 fontSize = 9.sp,
                                                 fontWeight = FontWeight.SemiBold,
-                                                color = if (src.usesJsScripting) Color(0xFFD97706) else MiuixTheme.colorScheme.primary,
+                                                color = if (src.usesJsScripting) Color(0xFF7C3AED) else MiuixTheme.colorScheme.primary,
                                             )
                                         }
                                     }

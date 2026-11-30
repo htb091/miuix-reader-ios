@@ -10,6 +10,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class LegadoBook(
     val bookUrl: String = "",
+    val tocUrl: String? = null,
     val origin: String = ORIGIN_LOCAL_BOOK,
     val originName: String = "本地书籍",
     val name: String = "",

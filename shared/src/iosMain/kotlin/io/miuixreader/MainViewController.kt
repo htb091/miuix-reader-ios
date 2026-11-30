@@ -15,3 +15,9 @@ fun handleOpenInUrl(urlString: String) {
 fun registerStatusBarHandler(handler: (Boolean) -> Unit) {
     PlatformBridge.setStatusBarStyleHandler(handler)
 }
+
+fun registerJsEvaluator(
+    evaluator: (String, String, String, String, String, String, (String, String) -> String) -> String?,
+) {
+    PlatformBridge.setJsEvaluator(evaluator)
+}

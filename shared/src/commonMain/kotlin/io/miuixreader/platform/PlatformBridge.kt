@@ -55,6 +55,15 @@ expect object PlatformBridge {
     fun pickTextDocument(onPicked: (String?) -> Unit)
     fun saveAppDataFile(relativePath: String, content: String): Boolean
     fun readAppDataFile(relativePath: String): String?
+    fun evaluateLegadoJs(
+        script: String,
+        result: String,
+        baseUrl: String,
+        sourceUrl: String,
+        key: String = "",
+        page: Int = 1,
+        ruleLookup: (String, String) -> String = { _, _ -> "" },
+    ): String?
     fun httpRequest(
         method: String,
         urlString: String,

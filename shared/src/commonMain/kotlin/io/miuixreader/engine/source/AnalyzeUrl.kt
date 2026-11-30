@@ -1,5 +1,6 @@
 package io.miuixreader.engine.source
 
+import io.miuixreader.platform.PlatformBridge
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -15,8 +16,8 @@ data class AnalyzedHttpRequest(
 )
 
 /**
- * Parses Legado 3.0 URL specs (e.g. `https://host/search?q={{key}}&p={{page}},{"method":"POST","body":"...","charset":"gbk","headers":{...}}`)
- * and resolves relative links cleanly against `baseUrl`.
+ * Parses Legado 3.0 URL specs including `<js>...</js>`, `@js:...`, `{{jsExpr}}`, and
+ * `url,{"method":"POST","body":"...","charset":"gbk","headers":{...}}` powered by Apple JavaScriptCore.
  */
 object AnalyzeUrl {
 
@@ -24,6 +25,8 @@ object AnalyzeUrl {
         ignoreUnknownKeys = true
         isLenient = true
     }
+    private val JS_TAG_REGEX = Regex("""<js>(.*?)</js>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val MUSTACHE_REGEX = Regex("""\{\{(.*?)\}\}""", RegexOption.DOT_MATCHES_ALL)
 
     fun buildRequest(
         ruleUrl: String,
@@ -31,18 +34,54 @@ object AnalyzeUrl {
         sourceHeaderJson: String? = null,
         key: String? = null,
         page: Int = 1,
+        sourceUrl: String = baseUrl,
     ): AnalyzedHttpRequest? {
-        val trimmed = ruleUrl.trim()
-        if (trimmed.isEmpty()) return null
-        // Skip JS-only dynamic URL rules in S1 (S2 JavaScriptCore will execute these!)
-        if (trimmed.startsWith("@js:", ignoreCase = true) || trimmed.startsWith("<js>", ignoreCase = true)) {
-            return null
+        var working = ruleUrl.trim()
+        if (working.isEmpty()) return null
+
+        // 1. Evaluate top-level `@js:` or `<js>...</js>` URL generators via JavaScriptCore!
+        if (working.startsWith("@js:", ignoreCase = true)) {
+            val script = working.substring(4).trim()
+            working = PlatformBridge.evaluateLegadoJs(
+                script = script,
+                result = "",
+                baseUrl = baseUrl,
+                sourceUrl = sourceUrl,
+                key = key.orEmpty(),
+                page = page,
+            )?.trim().orEmpty()
+        } else if (JS_TAG_REGEX.containsMatchIn(working)) {
+            working = JS_TAG_REGEX.replace(working) { m ->
+                PlatformBridge.evaluateLegadoJs(
+                    script = m.groupValues[1],
+                    result = "",
+                    baseUrl = baseUrl,
+                    sourceUrl = sourceUrl,
+                    key = key.orEmpty(),
+                    page = page,
+                )?.trim().orEmpty()
+            }.trim()
+        } else {
+            val trailingJsIdx = working.indexOf("@js:", ignoreCase = true)
+            if (trailingJsIdx > 0) {
+                val prefix = working.substring(0, trailingJsIdx).trim()
+                val script = working.substring(trailingJsIdx + 4).trim()
+                working = PlatformBridge.evaluateLegadoJs(
+                    script = script,
+                    result = prefix,
+                    baseUrl = baseUrl,
+                    sourceUrl = sourceUrl,
+                    key = key.orEmpty(),
+                    page = page,
+                )?.trim().orEmpty()
+            }
         }
+        if (working.isEmpty()) return null
 
         // Split `url,{optionsJson}` if trailing JSON option block exists
-        val splitIdx = findOptionsSplitIndex(trimmed)
-        val rawUrlPart = if (splitIdx >= 0) trimmed.substring(0, splitIdx).trim() else trimmed
-        val rawOptionsPart = if (splitIdx >= 0) trimmed.substring(splitIdx + 1).trim() else null
+        val splitIdx = findOptionsSplitIndex(working)
+        val rawUrlPart = if (splitIdx >= 0) working.substring(0, splitIdx).trim() else working
+        val rawOptionsPart = if (splitIdx >= 0) working.substring(splitIdx + 1).trim() else null
 
         var method = "GET"
         var rawBody: String? = null
@@ -79,7 +118,15 @@ object AnalyzeUrl {
         }
 
         val encodedKey = if (key != null) encodeQueryComponent(key) else ""
-        val substitutedUrl = substitutePlaceholders(rawUrlPart, encodedKey, key.orEmpty(), page, encodeKey = true)
+        val substitutedUrl = substitutePlaceholders(
+            template = rawUrlPart,
+            encodedKey = encodedKey,
+            rawKey = key.orEmpty(),
+            page = page,
+            encodeKey = true,
+            baseUrl = baseUrl,
+            sourceUrl = sourceUrl,
+        )
         val finalUrl = resolveUrl(baseUrl, substitutedUrl)
         if (!finalUrl.startsWith("http://", ignoreCase = true) && !finalUrl.startsWith("https://", ignoreCase = true)) {
             return null
@@ -87,7 +134,15 @@ object AnalyzeUrl {
 
         val finalBody = rawBody?.let { b ->
             val isJsonBody = b.trimStart().startsWith("{") || b.trimStart().startsWith("[")
-            substitutePlaceholders(b, encodedKey, key.orEmpty(), page, encodeKey = !isJsonBody)
+            substitutePlaceholders(
+                template = b,
+                encodedKey = encodedKey,
+                rawKey = key.orEmpty(),
+                page = page,
+                encodeKey = !isJsonBody,
+                baseUrl = baseUrl,
+                sourceUrl = sourceUrl,
+            )
         }
         if (finalBody != null && headers.keys.none { it.equals("Content-Type", ignoreCase = true) }) {
             headers["Content-Type"] = if (finalBody.trimStart().startsWith("{") || finalBody.trimStart().startsWith("[")) {
@@ -151,13 +206,32 @@ object AnalyzeUrl {
         rawKey: String,
         page: Int,
         encodeKey: Boolean,
+        baseUrl: String,
+        sourceUrl: String,
     ): String {
         val keyVal = if (encodeKey) encodedKey else rawKey
-        return template
+        var out = template
             .replace("{{key}}", keyVal)
             .replace("{{page}}", page.toString())
             .replace("searchKey", keyVal)
             .replace("searchPage", page.toString())
+        // Evaluate remaining `{{jsExpression}}` blocks via JavaScriptCore (e.g. `{{(page-1)*20}}`, `{{java.md5Encode(key)}}`)
+        if (MUSTACHE_REGEX.containsMatchIn(out)) {
+            out = MUSTACHE_REGEX.replace(out) { m ->
+                val expr = m.groupValues[1].trim()
+                if (expr.isEmpty()) "" else {
+                    PlatformBridge.evaluateLegadoJs(
+                        script = expr,
+                        result = "",
+                        baseUrl = baseUrl,
+                        sourceUrl = sourceUrl,
+                        key = rawKey,
+                        page = page,
+                    )?.trim().orEmpty()
+                }
+            }
+        }
+        return out
     }
 
     private fun findOptionsSplitIndex(input: String): Int {

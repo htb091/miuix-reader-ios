@@ -1,5 +1,6 @@
 package io.miuixreader.engine.source
 
+import io.miuixreader.platform.PlatformBridge
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -8,12 +9,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 /**
- * Pure-Kotlin Legado 3.0 `AnalyzeRule` evaluator (S1 declarative engine):
+ * Pure-Kotlin + Apple JavaScriptCore Legado 3.0 `AnalyzeRule` evaluator (S1 + S2):
  * - JSONPath (`$.data.list[*]`, `$..name`, `@json:...`)
  * - Legado CSS / Shorthand (`class.box@tag.li.0@tag.a@href`, `#content@textNodes`, `div.item > a@text`)
  * - Basic XPath (`//div[@id='content']//text()`, `//ul[@class='list']/li/a/@href`)
+ * - Embedded JavaScript (`<js>...</js>` and `@js:...`) executed via Apple JavaScriptCore (`LegadoJsRuntime`)
  * - Combinators (`||` first non-empty, `&&` concat all) & Regex (`##pattern##replacement`)
- * - Relative URL resolution when `isUrl = true`
  */
 object AnalyzeRule {
 
@@ -21,6 +22,7 @@ object AnalyzeRule {
         ignoreUnknownKeys = true
         isLenient = true
     }
+    private val JS_TAG_REGEX = Regex("""<js>(.*?)</js>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
 
     sealed interface RuleContent {
         data class Html(val element: HtmlElement) : RuleContent
@@ -39,14 +41,46 @@ object AnalyzeRule {
         return RuleContent.Html(HtmlDomParser.parse(rawText))
     }
 
-    fun getElements(content: RuleContent, rawRule: String?): List<RuleContent> {
-        val rule = stripJsSuffix(rawRule?.trim().orEmpty())
+    fun getElements(
+        content: RuleContent,
+        rawRule: String?,
+        baseUrl: String = "",
+        sourceUrl: String = baseUrl,
+    ): List<RuleContent> {
+        val fullRule = rawRule?.trim().orEmpty()
+        if (fullRule.isEmpty()) return emptyList()
+
+        // S2: Support `<js>...</js>` & `@js:...` returning JSON arrays or transformed HTML!
+        val (preRule, jsScript) = splitRuleAndJs(fullRule)
+        if (jsScript != null) {
+            val seedText = if (preRule.isBlank()) {
+                contentToRawString(content)
+            } else {
+                val preEls = getElements(content, preRule, baseUrl, sourceUrl)
+                if (preEls.size == 1) {
+                    contentToRawString(preEls.first())
+                } else {
+                    preEls.joinToString("\n") { contentToRawString(it) }
+                }
+            }
+            val jsOut = runJs(jsScript, seedText, baseUrl, sourceUrl) ?: return emptyList()
+            val parsed = parseRoot(jsOut)
+            return when (parsed) {
+                is RuleContent.JsonNode -> when (val el = parsed.element) {
+                    is JsonArray -> el.map { RuleContent.JsonNode(it) }
+                    else -> listOf(parsed)
+                }
+                else -> listOf(parsed)
+            }
+        }
+
+        val rule = preRule
         if (rule.isEmpty()) return emptyList()
 
         // Support `||` fallback branches
         if ("||" in rule) {
             for (branch in rule.split("||")) {
-                val res = getElements(content, branch)
+                val res = getElements(content, branch, baseUrl, sourceUrl)
                 if (res.isNotEmpty()) return res
             }
             return emptyList()
@@ -55,7 +89,7 @@ object AnalyzeRule {
         if ("&&" in rule) {
             val out = mutableListOf<RuleContent>()
             for (branch in rule.split("&&")) {
-                out.addAll(getElements(content, branch))
+                out.addAll(getElements(content, branch, baseUrl, sourceUrl))
             }
             return out
         }
@@ -104,14 +138,30 @@ object AnalyzeRule {
         baseUrl: String = "",
         isUrl: Boolean = false,
         preserveLineBreaks: Boolean = false,
+        sourceUrl: String = baseUrl,
     ): String {
-        val rule = stripJsSuffix(rawRule?.trim().orEmpty())
+        val fullRule = rawRule?.trim().orEmpty()
+        if (fullRule.isEmpty()) return ""
+
+        // S2: Support `<js>...</js>` & `@js:...` transformations!
+        val (preRule, jsScript) = splitRuleAndJs(fullRule)
+        if (jsScript != null) {
+            val seedText = if (preRule.isBlank()) {
+                contentToRawString(content)
+            } else {
+                getString(content, preRule, baseUrl, isUrl = false, preserveLineBreaks = preserveLineBreaks, sourceUrl = sourceUrl)
+            }
+            val jsOut = runJs(jsScript, seedText, baseUrl, sourceUrl).orEmpty().trim()
+            return if (isUrl && jsOut.isNotBlank()) AnalyzeUrl.resolveUrl(baseUrl, jsOut) else jsOut
+        }
+
+        val rule = preRule
         if (rule.isEmpty()) return ""
 
         // Fallback combinator `||`
         if ("||" in rule) {
             for (branch in rule.split("||")) {
-                val res = getString(content, branch, baseUrl, isUrl, preserveLineBreaks)
+                val res = getString(content, branch, baseUrl, isUrl, preserveLineBreaks, sourceUrl)
                 if (res.isNotBlank()) return res
             }
             return ""
@@ -119,7 +169,7 @@ object AnalyzeRule {
         // Concatenation combinator `&&`
         if ("&&" in rule) {
             val parts = rule.split("&&")
-                .map { getString(content, it, baseUrl, isUrl = false, preserveLineBreaks = preserveLineBreaks) }
+                .map { getString(content, it, baseUrl, isUrl = false, preserveLineBreaks = preserveLineBreaks, sourceUrl = sourceUrl) }
                 .filter { it.isNotBlank() }
             val joined = parts.joinToString(if (preserveLineBreaks) "\n" else " ")
             return if (isUrl && joined.isNotBlank()) AnalyzeUrl.resolveUrl(baseUrl, joined) else joined
@@ -521,13 +571,50 @@ object AnalyzeRule {
         }.getOrDefault(text)
     }
 
-    private fun stripJsSuffix(rule: String): String {
-        var out = rule
-        val jsIdx = out.indexOf("@js:", ignoreCase = true)
-        if (jsIdx >= 0) out = out.substring(0, jsIdx)
-        val tagIdx = out.indexOf("<js>", ignoreCase = true)
-        if (tagIdx >= 0) out = out.substring(0, tagIdx)
-        return out.trim()
+    private fun splitRuleAndJs(rule: String): Pair<String, String?> {
+        val tagMatch = JS_TAG_REGEX.find(rule)
+        if (tagMatch != null) {
+            val pre = rule.substring(0, tagMatch.range.first).trim()
+            val script = tagMatch.groupValues[1].trim()
+            return pre to script.takeIf { it.isNotEmpty() }
+        }
+        val atIdx = rule.indexOf("@js:", ignoreCase = true)
+        if (atIdx >= 0) {
+            val pre = rule.substring(0, atIdx).trim()
+            val script = rule.substring(atIdx + 4).trim()
+            return pre to script.takeIf { it.isNotEmpty() }
+        }
+        return rule to null
+    }
+
+    private fun runJs(
+        script: String,
+        seedResult: String,
+        baseUrl: String,
+        sourceUrl: String,
+    ): String? = PlatformBridge.evaluateLegadoJs(
+        script = script,
+        result = seedResult,
+        baseUrl = baseUrl,
+        sourceUrl = sourceUrl,
+        key = "",
+        page = 1,
+        ruleLookup = { contentStr, subRule ->
+            getString(
+                content = parseRoot(contentStr),
+                rawRule = subRule,
+                baseUrl = baseUrl,
+                isUrl = false,
+                preserveLineBreaks = true,
+                sourceUrl = sourceUrl,
+            )
+        },
+    )
+
+    private fun contentToRawString(content: RuleContent): String = when (content) {
+        is RuleContent.Html -> content.element.outerHtml()
+        is RuleContent.JsonNode -> content.element.toString()
+        is RuleContent.Text -> content.text
     }
 
     private fun toHtmlElement(content: RuleContent): HtmlElement? = when (content) {

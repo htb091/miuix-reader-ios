@@ -60,6 +60,25 @@ actual object PlatformBridge {
     private var openInListener: ((ImportedBookFile) -> Unit)? = null
     private var statusBarStyleHandler: ((Boolean) -> Unit)? = null
     private var lastDarkIcons: Boolean = true
+    private var jsEvaluator: ((String, String, String, String, String, String, (String, String) -> String) -> String?)? = null
+
+    fun setJsEvaluator(
+        handler: ((String, String, String, String, String, String, (String, String) -> String) -> String?)?,
+    ) {
+        jsEvaluator = handler
+    }
+
+    actual fun evaluateLegadoJs(
+        script: String,
+        result: String,
+        baseUrl: String,
+        sourceUrl: String,
+        key: String,
+        page: Int,
+        ruleLookup: (String, String) -> String,
+    ): String? = runCatching {
+        jsEvaluator?.invoke(script, result, baseUrl, sourceUrl, key, page.toString(), ruleLookup)
+    }.getOrNull()
 
     fun setStatusBarStyleHandler(handler: ((Boolean) -> Unit)?) {
         statusBarStyleHandler = handler

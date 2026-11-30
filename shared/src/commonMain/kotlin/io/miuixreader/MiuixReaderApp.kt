@@ -327,6 +327,9 @@ fun MiuixReaderApp() {
     var pendingCloudBook by remember { mutableStateOf<LocalBook?>(null) }
     var cloudBindStatus by remember { mutableStateOf<String?>(null) }
     var cloudBindBusy by remember { mutableStateOf(false) }
+    var pendingSearchBindBook by remember { mutableStateOf<LocalBook?>(null) }
+    var discoverAutoSearchKeyword by remember { mutableStateOf<String?>(null) }
+    var discoverAutoSearchToken by remember { mutableIntStateOf(0) }
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
@@ -459,7 +462,7 @@ fun MiuixReaderApp() {
             BookSourceEngine.saveSources(merged)
         }
 
-        // 3. Restore missing Android bookshelf books directly onto the iOS bookshelf & persist them!
+        // 3. Restore missing Android bookshelf books directly onto the iOS bookshelf & upgrade old placeholders!
         val entriesToRestore = if (includeOnlineBooks) {
             payload.allBookshelfEntries
         } else {
@@ -468,7 +471,9 @@ fun MiuixReaderApp() {
         val restoredById = restoredAndroidBooks.associateBy { it.id }.toMutableMap()
         val onlineById = persistedOnlineBooks.associateBy { it.id }.toMutableMap()
         val existingIds = updatedExistingBooks.map { it.id }.toMutableSet()
+        val upgradedPlaceholderIds = mutableSetOf<String>()
         val addedBooks = mutableListOf<LocalBook>()
+        var upgradedCount = 0
         var nextDeleted = deletedIds
 
         entriesToRestore.forEachIndexed { idx, entry ->
@@ -486,8 +491,19 @@ fun MiuixReaderApp() {
             if (isAndroidOnline) {
                 val id = "online-${BookSourceEngine.cacheKeyFor(entry.origin, entry.bookUrl)}"
                 if (id in nextDeleted) nextDeleted = nextDeleted - id
+
+                // Upgrade any stale blue "android-$key" placeholder previously restored before v1.2.0!
+                val legacyPlaceholderId = "android-$key"
+                val legacyPlaceholder = updatedExistingBooks.firstOrNull { it.id == legacyPlaceholderId && it.isCloudPlaceholder }
+                if (legacyPlaceholder != null) {
+                    upgradedPlaceholderIds.add(legacyPlaceholderId)
+                    restoredById.remove(legacyPlaceholderId)
+                    upgradedCount++
+                }
+
                 val existingOnline = onlineById[id]
-                val tint = existingOnline?.coverTintHex
+                val tint = legacyPlaceholder?.coverTintHex
+                    ?: existingOnline?.coverTintHex
                     ?: CoverPalettePool[(updatedExistingBooks.size + idx) % CoverPalettePool.size]
                 val record = PersistedOnlineBook(
                     id = id,
@@ -495,14 +511,15 @@ fun MiuixReaderApp() {
                     author = entry.author.trim(),
                     originSourceUrl = entry.origin,
                     onlineBookUrl = entry.bookUrl,
+                    onlineTocUrl = entry.tocUrl?.takeIf { it.isNotBlank() } ?: existingOnline?.onlineTocUrl,
                     coverUrl = entry.coverUrl,
                     coverTintHex = tint,
                     durChapterIndex = entry.durChapterIndex,
                     durChapterPos = entry.durChapterPos,
                     durChapterTitle = entry.durChapterTitle.orEmpty(),
                     totalChapters = entry.totalChapterNum.coerceAtLeast(1),
-                    durChapterTime = entry.durChapterTime,
-                    readTimeMillis = maxOf(readTime, existingOnline?.readTimeMillis ?: 0L),
+                    durChapterTime = maxOf(entry.durChapterTime, legacyPlaceholder?.durChapterTime ?: 0L),
+                    readTimeMillis = maxOf(readTime, legacyPlaceholder?.readTimeMillis ?: 0L, existingOnline?.readTimeMillis ?: 0L),
                 )
                 onlineById[id] = record
                 updatedProgress[id] = LegadoBookProgress(
@@ -513,7 +530,7 @@ fun MiuixReaderApp() {
                     durChapterTime = record.durChapterTime,
                     durChapterTitle = record.durChapterTitle.ifBlank { null },
                 )
-                val curFlags = updatedFlags[id] ?: BookUserFlags()
+                val curFlags = updatedFlags[id] ?: updatedFlags[legacyPlaceholderId] ?: BookUserFlags()
                 updatedFlags[id] = curFlags.copy(readTimeMillis = record.readTimeMillis)
                 if (id !in existingIds) {
                     existingIds.add(id)
@@ -582,10 +599,11 @@ fun MiuixReaderApp() {
         bookFlags = updatedFlags
         saveBookFlags(updatedFlags)
 
-        books = addedBooks + updatedExistingBooks
+        books = addedBooks + updatedExistingBooks.filterNot { it.id in upgradedPlaceholderIds }
         val totalMin = (payload.readRecords.sumOf { it.readTime } / 60_000L).coerceAtLeast(0L)
         val sourceNote = if (importedSourcesCount > 0) "、导入 $importedSourcesCount 个书源" else ""
-        val msg = "已恢复 ${payload.backupFileName}：新增 ${addedBooks.size} 本至书架、同步 ${matchedBooksCount} 本本地书进度$sourceNote（累计阅读 ${totalMin} 分钟）"
+        val upgradeNote = if (upgradedCount > 0) "、升级 $upgradedCount 本为在线直读" else ""
+        val msg = "已恢复 ${payload.backupFileName}：新增 ${addedBooks.size} 本$upgradeNote、同步 ${matchedBooksCount} 本本地进度$sourceNote（累计 ${totalMin} 分钟）"
         webDavStatusSummary = msg
         statusMessage = msg
         return msg
@@ -739,34 +757,79 @@ fun MiuixReaderApp() {
             deletedIds = nextDeleted
             saveDeletedIds(nextDeleted)
         }
+        val hitKey = BookFilenameParser.normalizedTitleKey(hit.name)
+        val matchedPlaceholder = pendingSearchBindBook ?: books.firstOrNull { b ->
+            b.isCloudPlaceholder &&
+                BookFilenameParser.normalizedTitleKey(b.name).let { pk ->
+                    pk.isNotEmpty() && (pk == hitKey || hitKey.startsWith(pk) || pk.startsWith(hitKey))
+                }
+        }
+        pendingSearchBindBook = null
+
         val existing = books.firstOrNull { it.id == id }
         val targetBook = if (existing != null) {
             existing
         } else {
-            val tint = CoverPalettePool[books.size % CoverPalettePool.size]
+            val tint = matchedPlaceholder?.coverTintHex ?: CoverPalettePool[books.size % CoverPalettePool.size]
             val record = PersistedOnlineBook(
                 id = id,
                 name = hit.name,
-                author = hit.author,
+                author = hit.author.ifBlank { matchedPlaceholder?.author.orEmpty() },
                 originSourceUrl = hit.sourceUrl,
                 onlineBookUrl = hit.bookUrl,
                 onlineTocUrl = hit.tocUrl,
                 coverUrl = hit.coverUrl,
                 coverTintHex = tint,
-                durChapterTitle = hit.lastChapter,
-                durChapterTime = 0L,
+                durChapterIndex = matchedPlaceholder?.durChapterIndex ?: 0,
+                durChapterPos = matchedPlaceholder?.durChapterPos ?: 0,
+                durChapterTitle = matchedPlaceholder?.durChapterTitle?.takeIf { it.isNotBlank() } ?: hit.lastChapter,
+                totalChapters = matchedPlaceholder?.totalChapters ?: 1,
+                durChapterTime = matchedPlaceholder?.durChapterTime ?: 0L,
+                readTimeMillis = matchedPlaceholder?.readTimeMillis ?: 0L,
             )
             val nextOnline = persistedOnlineBooks.filterNot { it.id == id } + record
             persistedOnlineBooks = nextOnline
             savePersistedOnlineBooks(nextOnline)
+
+            if (matchedPlaceholder != null) {
+                val nextRestored = restoredAndroidBooks.filterNot { it.id == matchedPlaceholder.id }
+                restoredAndroidBooks = nextRestored
+                saveRestoredAndroidBooks(nextRestored)
+                val nextProgress = progressMap + (
+                    id to LegadoBookProgress(
+                        name = record.name,
+                        author = record.author,
+                        durChapterIndex = record.durChapterIndex,
+                        durChapterPos = record.durChapterPos,
+                        durChapterTime = record.durChapterTime,
+                        durChapterTitle = record.durChapterTitle.ifBlank { null },
+                    )
+                    )
+                progressMap = nextProgress
+                savePersistedProgressMap(nextProgress)
+                val nextFlags = bookFlags + (
+                    id to BookUserFlags(
+                        isPinned = matchedPlaceholder.isPinned,
+                        isFavorite = matchedPlaceholder.isFavorite,
+                        readTimeMillis = record.readTimeMillis,
+                    )
+                    )
+                bookFlags = nextFlags
+                saveBookFlags(nextFlags)
+            }
+
             val created = hydrateBook(record.toLocalBook())
-            books = listOf(created) + books
+            books = listOf(created) + books.filterNot { matchedPlaceholder != null && it.id == matchedPlaceholder.id }
             created
         }
-        statusMessage = "已加入书架：${targetBook.name}"
+        statusMessage = if (matchedPlaceholder != null) {
+            "已绑定在线书源并继承进度：${targetBook.name}"
+        } else {
+            "已加入书架：${targetBook.name}"
+        }
         if (openImmediately) {
             selectedTab = 0
-            launchCoverRect = liveCoverRects[targetBook.id]
+            launchCoverRect = liveCoverRects[targetBook.id] ?: matchedPlaceholder?.let { liveCoverRects[it.id] }
             targetOpenBookId = targetBook.id
         }
     }
@@ -1048,6 +1111,10 @@ fun MiuixReaderApp() {
                                         settings = settings,
                                         isLandscape16x9 = isLandscape16x9,
                                         sharedBackdrop = sharedBackdrop,
+                                        autoSearchKeyword = discoverAutoSearchKeyword,
+                                        autoSearchToken = discoverAutoSearchToken,
+                                        bindingCloudBookName = pendingSearchBindBook?.name,
+                                        onClearBindMode = { pendingSearchBindBook = null },
                                         onImportSources = { incoming, originLabel ->
                                             val merged = BookSourceEngine.mergeSources(bookSources, incoming)
                                             bookSources = merged
@@ -1440,7 +1507,7 @@ fun MiuixReaderApp() {
                                     color = MiuixTheme.colorScheme.primary,
                                 )
                                 Text(
-                                    text = "该书籍已从安卓 Legado 云端备份恢复（已保留你的阅读进度）。因 backup*.zip 不包含书籍原文件，请从「文件」导入一次对应 TXT/EPUB，系统将自动绑定此进度并立即打开续读。",
+                                    text = "该书籍为安卓本地备份占位（无本地原文件）。你可以直接用已导入的书源搜索源网站在线续读，或从「文件」导入 TXT/EPUB，均会自动保留你的安卓进度。",
                                     fontSize = 12.sp,
                                     color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 )
@@ -1449,6 +1516,29 @@ fun MiuixReaderApp() {
                                         text = cloudBindStatus!!,
                                         fontSize = 12.sp,
                                         color = MiuixTheme.colorScheme.onSurface,
+                                    )
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(Color(0xFF10B981))
+                                        .hyperOsPressScale(hapticOnTap = true) {
+                                            if (cloudBindBusy) return@hyperOsPressScale
+                                            pendingSearchBindBook = activeCloudBook
+                                            discoverAutoSearchKeyword = activeCloudBook.name
+                                            discoverAutoSearchToken++
+                                            pendingCloudBook = null
+                                            selectedTab = 1
+                                        }
+                                        .padding(vertical = 13.dp),
+                                ) {
+                                    Text(
+                                        text = "用书源搜原网站在线读（继承进度）",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White,
                                     )
                                 }
                                 Row(

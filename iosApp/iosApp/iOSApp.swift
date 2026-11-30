@@ -4,6 +4,10 @@ import ComposeApp
 
 @main
 struct MiuixReaderIOSApp: App {
+    init() {
+        LegadoJsRuntime.install()
+    }
+
     var body: some Scene {
         WindowGroup {
             ComposeRootView()
