@@ -16,6 +16,13 @@ data class WebDavHttpResponse(
     val errorMessage: String? = null,
 )
 
+data class HttpTextResponse(
+    val statusCode: Int,
+    val finalUrl: String = "",
+    val bodyText: String = "",
+    val errorMessage: String? = null,
+)
+
 data class PdfOutlineEntry(
     val title: String,
     val pageIndex: Int,
@@ -45,6 +52,18 @@ expect object PlatformBridge {
     fun decodeImageBitmap(bytes: ByteArray): ImageBitmap?
     fun renderPdfCoverThumbnail(filePath: String, maxWidthPx: Int = 300): ByteArray?
     fun inspectPdfDocument(filePath: String): PdfDocumentInfo?
+    fun pickTextDocument(onPicked: (String?) -> Unit)
+    fun saveAppDataFile(relativePath: String, content: String): Boolean
+    fun readAppDataFile(relativePath: String): String?
+    fun httpRequest(
+        method: String,
+        urlString: String,
+        headers: Map<String, String> = emptyMap(),
+        body: String? = null,
+        charsetHint: String? = null,
+        timeoutSeconds: Double = 15.0,
+        onResult: (HttpTextResponse) -> Unit,
+    )
     fun webDavRequest(
         method: String,
         urlString: String,

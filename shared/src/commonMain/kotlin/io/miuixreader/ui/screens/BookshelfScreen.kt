@@ -599,13 +599,20 @@ private fun BookGridItem(
                         .align(Alignment.TopEnd)
                         .clip(RoundedCornerShape(6.dp))
                         .background(
-                            if (book.isCloudPlaceholder) Color(0xFF0A84FF).copy(alpha = 0.78f)
-                            else Color.Black.copy(alpha = 0.34f),
+                            when {
+                                book.isCloudPlaceholder -> Color(0xFF0A84FF).copy(alpha = 0.78f)
+                                book.isOnlineBook -> Color(0xFF10B981).copy(alpha = 0.82f)
+                                else -> Color.Black.copy(alpha = 0.34f)
+                            },
                         )
                         .padding(horizontal = 5.dp, vertical = 2.dp),
                 ) {
                     Text(
-                        text = if (book.isCloudPlaceholder) "云端" else book.format.badge,
+                        text = when {
+                            book.isCloudPlaceholder -> "云端"
+                            book.isOnlineBook -> "在线"
+                            else -> book.format.badge
+                        },
                         fontSize = 9.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White,

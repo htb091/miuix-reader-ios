@@ -338,14 +338,14 @@ fun SettingsScreen(
                     )
                     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                         Text(
-                            text = "Miuix Reader · iOS 16 (v1.1.0)",
+                            text = "Miuix Reader · iOS 16 (v1.2.0 在线书源引擎 S1)",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.onSurface,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "支持 TXT（内置 ${LegadoTxtTocEngine.defaultRules.size} 套 Legado 分章正则）、原生 EPUB 2&3 与 Apple PDFKit 矢量阅读；兼容安卓 Legado WebDAV 章节标题级精准进度互通。",
+                            text = "支持 TXT / EPUB 2&3 / Apple PDFKit 本地阅读、Legado 在线书源引擎（CSS / JSONPath / XPath / 正则 + 章节预缓存）与安卓 Legado WebDAV 备份及进度互通。",
                             fontSize = 12.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )

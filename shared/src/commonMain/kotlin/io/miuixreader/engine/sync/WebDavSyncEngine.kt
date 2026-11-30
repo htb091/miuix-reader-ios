@@ -1,7 +1,9 @@
 package io.miuixreader.engine.sync
 
+import io.miuixreader.engine.source.BookSourceEngine
 import io.miuixreader.model.LegadoBook
 import io.miuixreader.model.LegadoBookProgress
+import io.miuixreader.model.LegadoBookSource
 import io.miuixreader.model.LegadoReadRecord
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.ImportedBookFile
@@ -80,6 +82,7 @@ data class BackupRestorePayload(
     val allBookshelfEntries: List<LegadoBook>,
     val localBookEntries: List<LegadoBook>,
     val readRecords: List<LegadoReadRecord>,
+    val bookSources: List<LegadoBookSource> = emptyList(),
 )
 
 /**
@@ -408,13 +411,14 @@ object WebDavSyncEngine {
             return Result.failure(IllegalStateException("下载备份失败 (HTTP ${resp.statusCode})"))
         }
         val extracted = runCatching {
-            MiniZipReader.extractEntries(resp.body, setOf("bookshelf.json", "readRecord.json"))
+            MiniZipReader.extractEntries(resp.body, setOf("bookshelf.json", "readRecord.json", "bookSource.json"))
         }.getOrElse { err ->
             return Result.failure(IllegalStateException("解压备份失败：${err.message}"))
         }
 
         val bookshelfBytes = extracted["bookshelf.json"]
         val readRecordBytes = extracted["readRecord.json"]
+        val bookSourceBytes = extracted["bookSource.json"]
 
         val allBooks: List<LegadoBook> = bookshelfBytes?.let { bytes ->
             runCatching { syncJson.decodeFromString<List<LegadoBook>>(bytes.decodeToString()) }
@@ -428,14 +432,45 @@ object WebDavSyncEngine {
                 .getOrDefault(emptyList())
         }.orEmpty()
 
+        val bookSources: List<LegadoBookSource> = bookSourceBytes?.let { bytes ->
+            runCatching { BookSourceEngine.parseBookSourcesJson(bytes.decodeToString()) }
+                .getOrDefault(emptyList())
+        }.orEmpty()
+
         return Result.success(
             BackupRestorePayload(
                 backupFileName = backup.fileName,
                 allBookshelfEntries = allBooks,
                 localBookEntries = localBooks,
                 readRecords = readRecords,
+                bookSources = bookSources,
             ),
         )
+    }
+
+    /**
+     * Convenience read-only helper: downloads the latest Android `backup*.zip` and extracts `bookSource.json`.
+     */
+    suspend fun importBookSourcesFromLatestBackup(config: WebDavConfig): Result<Pair<String, List<LegadoBookSource>>> {
+        val zips = listBackupZips(config).getOrElse { return Result.failure(it) }
+        val latest = zips.firstOrNull()
+            ?: return Result.failure(IllegalStateException("云端目录 ${config.rootUrl()} 未发现安卓 backup*.zip 备份"))
+        val resp = request(method = "GET", url = latest.downloadUrl, config = config)
+        if (resp.errorMessage != null) {
+            return Result.failure(IllegalStateException("下载备份失败：${resp.errorMessage}"))
+        }
+        if (resp.statusCode !in 200..299 || resp.body == null) {
+            return Result.failure(IllegalStateException("下载备份失败 (HTTP ${resp.statusCode})"))
+        }
+        val extracted = runCatching {
+            MiniZipReader.extractEntries(resp.body, setOf("bookSource.json"))
+        }.getOrElse { err ->
+            return Result.failure(IllegalStateException("解压失败：${err.message}"))
+        }
+        val bsBytes = extracted["bookSource.json"]
+            ?: return Result.failure(IllegalStateException("最新备份 ${latest.fileName} 中不包含 bookSource.json"))
+        val sources = BookSourceEngine.parseBookSourcesJson(bsBytes.decodeToString())
+        return Result.success(latest.fileName to sources)
     }
 
     /**

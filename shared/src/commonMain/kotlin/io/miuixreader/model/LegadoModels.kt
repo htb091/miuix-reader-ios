@@ -132,7 +132,14 @@ data class LocalBook(
     val isFavorite: Boolean = false,
     val syncedFromWebDav: Boolean = false,
     val isCloudPlaceholder: Boolean = false,
+    val originSourceUrl: String? = null,
+    val onlineBookUrl: String? = null,
+    val onlineTocUrl: String? = null,
+    val coverUrl: String? = null,
 ) {
+    val isOnlineBook: Boolean
+        get() = !originSourceUrl.isNullOrBlank() && !onlineBookUrl.isNullOrBlank()
+
     val progressPercent: Float
         get() = if (totalChapters <= 1) {
             if (durChapterPos > 0) 0.5f else 0f

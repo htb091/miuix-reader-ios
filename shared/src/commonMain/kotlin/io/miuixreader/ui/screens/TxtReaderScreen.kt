@@ -55,6 +55,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -92,10 +93,15 @@ import io.miuixreader.engine.reader.ReaderTapZoneMode
 import io.miuixreader.engine.reader.ReaderTransitionMode
 import io.miuixreader.engine.reader.ReaderTurnDirection
 import io.miuixreader.engine.reader.TextPaginator
+import io.miuixreader.engine.source.BookSourceEngine
 import io.miuixreader.engine.sync.ChapterTitleMatcher
 import io.miuixreader.engine.txt.LegadoTxtTocEngine
+import io.miuixreader.model.BookChapter
 import io.miuixreader.model.BookFormat
+import io.miuixreader.model.LegadoBookSource
+import io.miuixreader.model.LegadoTxtTocRule
 import io.miuixreader.model.LocalBook
+import io.miuixreader.model.OnlineChapter
 import io.miuixreader.platform.PlatformBridge
 import io.miuixreader.ui.icons.MiuixReaderIcons
 import io.miuixreader.ui.miuix.GlassHighlightSize
@@ -145,21 +151,40 @@ fun TxtReaderScreen(
     settings: ReaderSettings,
     isLandscape16x9: Boolean,
     deferLoading: Boolean = false,
+    onlineBookSource: LegadoBookSource? = null,
     onUpdateSettings: (ReaderSettings) -> Unit,
     onProgressChanged: (chapterIndex: Int, charOffset: Int, chapterTitle: String, totalChapters: Int, userMoved: Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
     var selectedRuleId by remember(book.id) { mutableStateOf(book.tocRuleId) }
+    val isOnlineMode = book.isOnlineBook
+
+    // Online book state (TOC + disk-backed chapter text cache + next-3-chapter preloader)
+    var onlineChapters by remember(book.id) { mutableStateOf<List<OnlineChapter>>(emptyList()) }
+    var onlineError by remember(book.id) { mutableStateOf<String?>(null) }
+    val onlineChapterTexts = remember(book.id) { mutableStateMapOf<Int, String>() }
+    var onlineContentVersion by remember(book.id) { mutableIntStateOf(0) }
+    val onlineCacheKey = remember(book.id, book.originSourceUrl, book.onlineBookUrl) {
+        if (isOnlineMode) {
+            BookSourceEngine.cacheKeyFor(book.originSourceUrl.orEmpty(), book.onlineBookUrl.orEmpty())
+        } else {
+            ""
+        }
+    }
 
     // Instant 0ms hit if preloaded in BookContentCache; otherwise defer heavy disk read & regex
     // until HyperOS open animation completes so launching stays locked at 60fps!
     val initialCached = remember(book.id, selectedRuleId) {
-        BookContentCache.get(book.id, selectedRuleId)
-            ?: if (book.sampleContent != null) {
-                BookContentCache.loadAndCacheBlocking(book, selectedRuleId)
-            } else {
-                null
-            }
+        if (isOnlineMode) {
+            null
+        } else {
+            BookContentCache.get(book.id, selectedRuleId)
+                ?: if (book.sampleContent != null) {
+                    BookContentCache.loadAndCacheBlocking(book, selectedRuleId)
+                } else {
+                    null
+                }
+        }
     }
     var fullText by remember(book.id, book.filePath) {
         mutableStateOf(initialCached?.fullText ?: "")
@@ -193,7 +218,64 @@ fun TxtReaderScreen(
     }
     var initialEmittedPos by remember(book.id) { mutableStateOf<Pair<Int, Int>?>(null) }
 
-    LaunchedEffect(book.id, book.filePath, selectedRuleId, deferLoading) {
+    LaunchedEffect(book.id, book.filePath, selectedRuleId, deferLoading, onlineBookSource?.bookSourceUrl) {
+        if (isOnlineMode) {
+            if (deferLoading) return@LaunchedEffect
+            isLoadingBook = true
+            onlineError = null
+            // 1. Try instant local TOC cache first
+            val cachedToc = withContext(Dispatchers.Default) {
+                BookSourceEngine.loadCachedToc(onlineCacheKey)
+            }
+            val resolvedToc: List<OnlineChapter> = if (!cachedToc.isNullOrEmpty()) {
+                cachedToc
+            } else if (onlineBookSource != null && !book.onlineBookUrl.isNullOrBlank()) {
+                BookSourceEngine.fetchToc(
+                    source = onlineBookSource,
+                    bookUrl = book.onlineBookUrl,
+                    knownTocUrl = book.onlineTocUrl,
+                    cacheKey = onlineCacheKey,
+                ).fold(
+                    onSuccess = { it },
+                    onFailure = { err ->
+                        onlineError = err.message ?: "获取在线目录失败"
+                        emptyList()
+                    },
+                )
+            } else {
+                onlineError = "未找到对应的书源配置（请在「发现 -> 书源管理」导入对应书源）"
+                emptyList()
+            }
+
+            if (resolvedToc.isNotEmpty()) {
+                onlineChapters = resolvedToc
+                val mapped = resolvedToc.map { oc ->
+                    BookChapter(index = oc.index, title = oc.title, startOffset = 0, endOffset = 0)
+                }
+                parseResult = LegadoTxtTocEngine.ParseResult(
+                    chapters = mapped,
+                    matchedRule = LegadoTxtTocRule(
+                        id = -200L,
+                        name = "在线书源：${onlineBookSource?.bookSourceName ?: "已缓存"}",
+                        rule = "Legado BookSource",
+                    ),
+                )
+                initialAnchorResolved = true
+                currentChapterIdx = ChapterTitleMatcher.resolveChapterIndex(
+                    chapters = mapped,
+                    fallbackIndex = book.durChapterIndex,
+                    targetTitle = book.durChapterTitle,
+                )
+            } else {
+                val errBody = onlineError ?: "未能拉取在线目录"
+                fullText = errBody
+                parseResult = LegadoTxtTocEngine.splitChapters(errBody)
+                currentChapterIdx = 0
+            }
+            isLoadingBook = false
+            return@LaunchedEffect
+        }
+
         val hit = BookContentCache.get(book.id, selectedRuleId)
         if (hit != null) {
             fullText = hit.fullText
@@ -227,6 +309,34 @@ fun TxtReaderScreen(
             targetTitle = book.durChapterTitle,
         )
         isLoadingBook = false
+    }
+
+    // Online chapter fetcher + automatic next-3-chapter pre-cache (0ms instant page turns!)
+    LaunchedEffect(isOnlineMode, currentChapterIdx, onlineChapters.size, onlineBookSource?.bookSourceUrl) {
+        if (!isOnlineMode || onlineChapters.isEmpty()) return@LaunchedEffect
+        val src = onlineBookSource ?: return@LaunchedEffect
+        val indicesToLoad = buildList {
+            add(currentChapterIdx)
+            if (currentChapterIdx + 1 in onlineChapters.indices) add(currentChapterIdx + 1)
+            if (currentChapterIdx + 2 in onlineChapters.indices) add(currentChapterIdx + 2)
+            if (currentChapterIdx + 3 in onlineChapters.indices) add(currentChapterIdx + 3)
+            if (currentChapterIdx - 1 in onlineChapters.indices) add(currentChapterIdx - 1)
+        }
+        for (idx in indicesToLoad) {
+            if (onlineChapterTexts[idx] != null) continue
+            val ch = onlineChapters.getOrNull(idx) ?: continue
+            val res = BookSourceEngine.fetchChapterContent(src, ch, onlineCacheKey)
+            val body = res.fold(
+                onSuccess = { it },
+                onFailure = { err ->
+                    if (idx == currentChapterIdx) "本章加载失败：${err.message ?: "请检查网络或切换书源"}" else null
+                },
+            )
+            if (body != null) {
+                onlineChapterTexts[idx] = body
+                onlineContentVersion++
+            }
+        }
     }
 
     val chapters = parseResult?.chapters.orEmpty()
@@ -358,7 +468,7 @@ fun TxtReaderScreen(
                 fontWeightIndex = settings.fontWeightIndex,
             )
 
-            val chapterCache = remember(fullText, chapters, paginationSpec, bodyStyle) {
+            val chapterCache = remember(fullText, chapters, paginationSpec, bodyStyle, onlineContentVersion) {
                 mutableMapOf<Int, List<PaginatedPage>>()
             }
 
@@ -366,11 +476,17 @@ fun TxtReaderScreen(
                 if (chIdx !in chapters.indices) return emptyList()
                 return chapterCache.getOrPut(chIdx) {
                     val ch = chapters[chIdx]
+                    val rawBody = if (isOnlineMode && onlineChapters.isNotEmpty()) {
+                        onlineChapterTexts[chIdx]
+                            ?: "正在从书源加载「${ch.title}」…\n\n加载完成后将自动缓存到本地并预读后续 3 章。"
+                    } else {
+                        LegadoTxtTocEngine.sliceChapterText(fullText, ch)
+                    }
                     TextPaginator.paginateChapter(
                         textMeasurer = textMeasurer,
                         chapterIndex = chIdx,
                         chapterTitle = ch.title,
-                        rawChapterText = LegadoTxtTocEngine.sliceChapterText(fullText, ch),
+                        rawChapterText = rawBody,
                         bodyStyle = bodyStyle,
                         spec = paginationSpec,
                         firstPageHeaderReservePx = firstPageHeaderReservePx,
@@ -378,13 +494,13 @@ fun TxtReaderScreen(
                 }
             }
 
-            val currentPages = remember(chapterCache, currentChapterIdx, chapters.size) {
+            val currentPages = remember(chapterCache, currentChapterIdx, chapters.size, onlineContentVersion) {
                 getChapterPages(currentChapterIdx)
             }
-            val prevChapterLastPage = remember(chapterCache, currentChapterIdx, chapters.size) {
+            val prevChapterLastPage = remember(chapterCache, currentChapterIdx, chapters.size, onlineContentVersion) {
                 if (currentChapterIdx > 0) getChapterPages(currentChapterIdx - 1).lastOrNull() else null
             }
-            val nextChapterFirstPage = remember(chapterCache, currentChapterIdx, chapters.size) {
+            val nextChapterFirstPage = remember(chapterCache, currentChapterIdx, chapters.size, onlineContentVersion) {
                 if (currentChapterIdx < chapters.lastIndex) getChapterPages(currentChapterIdx + 1).firstOrNull() else null
             }
 
