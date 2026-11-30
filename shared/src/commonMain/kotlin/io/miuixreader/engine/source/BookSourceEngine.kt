@@ -234,6 +234,14 @@ object BookSourceEngine {
         jobs.awaitAll().flatten()
     }
 
+    suspend fun testSourceSearch(
+        source: LegadoBookSource,
+        keyword: String = "我的",
+    ): Result<Int> = runCatching {
+        val hits = searchSingleSource(source, keyword)
+        hits.size
+    }
+
     suspend fun searchSingleSource(
         source: LegadoBookSource,
         keyword: String,

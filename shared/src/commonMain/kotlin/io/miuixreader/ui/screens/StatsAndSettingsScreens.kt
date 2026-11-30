@@ -697,17 +697,13 @@ fun SettingsScreen(
     books: List<LocalBook> = emptyList(),
     dirtyBookIds: Set<String> = emptySet(),
     sources: List<LegadoBookSource> = emptyList(),
-    openSourceManagerToken: Int = 0,
     isLandscape16x9: Boolean,
     sharedBackdrop: LayerBackdrop?,
     webDavStatusSummary: String?,
     isWebDavSyncing: Boolean,
     onUpdateSettings: (ReaderSettings) -> Unit,
     onSyncWebDavBooks: (Set<String>?) -> Unit,
-    onImportSources: (List<LegadoBookSource>, String) -> Unit = { _, _ -> },
-    onToggleSourceEnabled: (String, Boolean) -> Unit = { _, _ -> },
-    onDeleteSource: (String) -> Unit = {},
-    onClearAllSources: () -> Unit = {},
+    onOpenBookSourceManager: () -> Unit = {},
     onAndroidBackupRestored: (BackupRestorePayload, Boolean) -> String,
     onNavigateToBookshelf: () -> Unit,
     onRemoteBookDownloaded: (ImportedBookFile) -> Unit,
@@ -726,15 +722,6 @@ fun SettingsScreen(
     var showMotionSheet by remember { mutableStateOf(false) }
     var showSyncSheet by remember { mutableStateOf(false) }
     var syncSheetPage by remember { mutableStateOf(SyncSheetPage.OVERVIEW) }
-    var showSourceManagerSheet by remember { mutableStateOf(false) }
-    var lastOpenSourceToken by remember { mutableIntStateOf(0) }
-
-    LaunchedEffect(openSourceManagerToken) {
-        if (openSourceManagerToken > 0 && openSourceManagerToken != lastOpenSourceToken) {
-            lastOpenSourceToken = openSourceManagerToken
-            showSourceManagerSheet = true
-        }
-    }
 
     val collapseFraction by remember {
         derivedStateOf { (scrollState.value / collapseRangePx).coerceIn(0f, 1f) }
@@ -824,11 +811,11 @@ fun SettingsScreen(
                             summary = if (sources.isEmpty()) {
                                 "导入与管理 Legado 在线书源"
                             } else {
-                                "已导入 ${sources.size} 个书源 · 支持导入与开关管理"
+                                "已导入 ${sources.size} 个书源 · 支持分组、多选与批量操作"
                             },
                             onClick = {
                                 PlatformBridge.hapticLight()
-                                showSourceManagerSheet = true
+                                onOpenBookSourceManager()
                             },
                         )
                     }
@@ -839,12 +826,12 @@ fun SettingsScreen(
                     Column {
                         ArrowPreference(
                             title = "扫描本地书库",
-                            summary = "刷新「文件 -> Miuix Reader -> books」目录",
+                            summary = "刷新「文件 -> Folio -> books」目录",
                             onClick = onRescanSandbox,
                         )
                         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                             Text(
-                                text = "Miuix Reader · iOS 16 (v1.5.1)",
+                                text = "Folio · iOS 16 (v2.0.0)",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MiuixTheme.colorScheme.onSurface,
@@ -1815,282 +1802,6 @@ fun SettingsScreen(
                                         }
                                     }
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Sub-sheet 4 (Item 11): BookSource Manager relocated into Settings!
-        OverlayBottomSheet(
-            show = showSourceManagerSheet,
-            title = "书源管理 (${sources.size})",
-            insideMargin = DpSize(16.dp, 0.dp),
-            defaultWindowInsetsPadding = false,
-            onDismissRequest = { showSourceManagerSheet = false },
-        ) {
-            var managerStatus by remember(showSourceManagerSheet) { mutableStateOf<String?>(null) }
-            var busyImporting by remember { mutableStateOf(false) }
-            var showUrlInput by remember { mutableStateOf(false) }
-            var urlText by remember { mutableStateOf("") }
-            var filterText by remember { mutableStateOf("") }
-
-            val filteredSources = remember(sources, filterText) {
-                val q = filterText.trim()
-                if (q.isEmpty()) sources
-                else sources.filter {
-                    it.bookSourceName.contains(q, ignoreCase = true) ||
-                        it.bookSourceGroup.orEmpty().contains(q, ignoreCase = true) ||
-                        it.bookSourceUrl.contains(q, ignoreCase = true)
-                }
-            }
-
-            Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .fillMaxHeight(if (isLandscape16x9) 0.84f else 0.76f),
-            ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    ImportActionPill(
-                        label = if (busyImporting) "导入中…" else "坚果云备份",
-                        primary = true,
-                        modifier = Modifier.weight(1.2f),
-                        onClick = {
-                            if (busyImporting) return@ImportActionPill
-                            val cfg = settings.toWebDavConfig()
-                            if (!cfg.isConfigured) {
-                                managerStatus = "请先在「同步与备份 -> WebDAV 账号配置」填写坚果云信息"
-                                return@ImportActionPill
-                            }
-                            busyImporting = true
-                            managerStatus = "正在从最新安卓备份提取 bookSource.json…"
-                            scope.launch {
-                                val res = WebDavSyncEngine.importBookSourcesFromLatestBackup(cfg)
-                                busyImporting = false
-                                res.fold(
-                                    onSuccess = { (fileName, imported) ->
-                                        onImportSources(imported, fileName)
-                                        val ready = imported.count { it.isTextSource && !it.searchUrl.isNullOrBlank() }
-                                        managerStatus = "已从 $fileName 导入 ${imported.size} 个书源（可搜索 $ready 个）"
-                                    },
-                                    onFailure = { err ->
-                                        managerStatus = err.message ?: "导入失败"
-                                    },
-                                )
-                            }
-                        },
-                    )
-                    ImportActionPill(
-                        label = "网络链接",
-                        primary = false,
-                        modifier = Modifier.weight(1f),
-                        onClick = { showUrlInput = !showUrlInput },
-                    )
-                    ImportActionPill(
-                        label = "本地 JSON",
-                        primary = false,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            if (busyImporting) return@ImportActionPill
-                            PlatformBridge.pickTextDocument { raw ->
-                                if (raw != null) {
-                                    val parsed = BookSourceEngine.parseBookSourcesJson(raw)
-                                    if (parsed.isEmpty()) {
-                                        managerStatus = "所选文件未解析到有效 Legado 书源 JSON"
-                                    } else {
-                                        onImportSources(parsed, "本地文件")
-                                        val ready = parsed.count { it.isTextSource && !it.searchUrl.isNullOrBlank() }
-                                        managerStatus = "已导入 ${parsed.size} 个书源（可搜索 $ready 个）"
-                                    }
-                                }
-                            }
-                        },
-                    )
-                }
-
-                if (showUrlInput) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MiuixTheme.colorScheme.surfaceContainer)
-                                .padding(horizontal = 10.dp, vertical = 10.dp),
-                        ) {
-                            if (urlText.isEmpty()) {
-                                Text(
-                                    text = "粘贴书源 JSON 订阅链接…",
-                                    fontSize = 13.sp,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                )
-                            }
-                            BasicTextField(
-                                value = urlText,
-                                onValueChange = { urlText = it },
-                                singleLine = true,
-                                textStyle = TextStyle(fontSize = 13.sp, color = MiuixTheme.colorScheme.onSurface),
-                                cursorBrush = SolidColor(MiuixTheme.colorScheme.primary),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        ImportActionPill(
-                            label = "拉取",
-                            primary = true,
-                            onClick = {
-                                if (busyImporting || urlText.isBlank()) return@ImportActionPill
-                                busyImporting = true
-                                managerStatus = "正在拉取网络书源…"
-                                scope.launch {
-                                    val res = BookSourceEngine.importFromUrl(urlText)
-                                    busyImporting = false
-                                    res.fold(
-                                        onSuccess = { imported ->
-                                            onImportSources(imported, "网络链接")
-                                            showUrlInput = false
-                                            urlText = ""
-                                            managerStatus = "已从链接导入 ${imported.size} 个书源"
-                                        },
-                                        onFailure = { err ->
-                                            managerStatus = err.message ?: "拉取失败"
-                                        },
-                                    )
-                                }
-                            },
-                        )
-                    }
-                }
-
-                if (!managerStatus.isNullOrBlank()) {
-                    Text(
-                        text = managerStatus!!,
-                        fontSize = 12.sp,
-                        color = MiuixTheme.colorScheme.primary,
-                    )
-                }
-
-                if (sources.isNotEmpty()) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(MiuixTheme.colorScheme.surfaceContainer)
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                        ) {
-                            if (filterText.isEmpty()) {
-                                Text(
-                                    text = "筛选书源名 / 分组…",
-                                    fontSize = 12.sp,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                )
-                            }
-                            BasicTextField(
-                                value = filterText,
-                                onValueChange = { filterText = it },
-                                singleLine = true,
-                                textStyle = TextStyle(fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurface),
-                                cursorBrush = SolidColor(MiuixTheme.colorScheme.primary),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        Text(
-                            text = "清空",
-                            fontSize = 12.sp,
-                            color = Color(0xFFEF4444),
-                            modifier = Modifier
-                                .clickable {
-                                    PlatformBridge.hapticMedium()
-                                    onClearAllSources()
-                                    managerStatus = "已清空全部书源"
-                                }
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                        )
-                    }
-                }
-
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = navBarBottomDp + 24.dp),
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                ) {
-                    items(filteredSources, key = { it.bookSourceUrl }) { src ->
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = src.bookSourceName,
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = MiuixTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false),
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(
-                                                    if (src.usesJsScripting) Color(0xFF8B5CF6).copy(alpha = 0.16f)
-                                                    else MiuixTheme.colorScheme.primary.copy(alpha = 0.14f),
-                                                )
-                                                .padding(horizontal = 5.dp, vertical = 1.dp),
-                                        ) {
-                                            Text(
-                                                text = if (src.usesJsScripting) "JS" else "规则",
-                                                fontSize = 9.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = if (src.usesJsScripting) Color(0xFF7C3AED) else MiuixTheme.colorScheme.primary,
-                                            )
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = buildString {
-                                            src.bookSourceGroup?.takeIf { it.isNotBlank() }?.let { append("[$it] ") }
-                                            append(src.bookSourceUrl)
-                                        },
-                                        fontSize = 11.sp,
-                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "删",
-                                    fontSize = 12.sp,
-                                    color = Color(0xFFEF4444).copy(alpha = 0.8f),
-                                    modifier = Modifier
-                                        .clickable { onDeleteSource(src.bookSourceUrl) }
-                                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                                )
-                                Switch(
-                                    checked = src.enabled,
-                                    onCheckedChange = { onToggleSourceEnabled(src.bookSourceUrl, it) },
-                                )
                             }
                         }
                     }

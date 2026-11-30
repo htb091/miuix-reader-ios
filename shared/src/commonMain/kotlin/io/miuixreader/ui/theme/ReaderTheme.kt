@@ -110,6 +110,7 @@ data class ReaderSettings(
     val autoSyncOnBookExit: Boolean = true,
     val autoSyncOnAppBackground: Boolean = true,
     val autoSyncDirtyOnly: Boolean = true,
+    val readerProgressBarMode: Int = 0, // 0=全书进度（按章）, 1=章内进度（按页）
 )
 
 @Composable

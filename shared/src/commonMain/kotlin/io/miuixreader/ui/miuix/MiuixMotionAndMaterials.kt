@@ -1,7 +1,12 @@
 package io.miuixreader.ui.miuix
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
@@ -423,10 +428,11 @@ fun MiuixGlassHighlightButton(
         isDark -> Color(0xFF3E424D)
         else -> Color.White
     }
+    // Directly follows LocalGlassAppearance opacity, blur radius, highlight angle & highlight width!
     val tintAlpha = when {
-        highlighted -> if (useRealBlur) (glassCfg.opacity + 0.34f).coerceIn(0.78f, 0.96f) else 0.98f
-        isDark -> if (useRealBlur) (glassCfg.opacity + 0.24f).coerceIn(0.76f, 0.92f) else 0.92f
-        else -> if (useRealBlur) (glassCfg.opacity + 0.34f).coerceIn(0.88f, 0.97f) else 0.98f
+        highlighted -> if (useRealBlur) (glassCfg.opacity + 0.28f).coerceIn(0.45f, 0.96f) else 0.96f
+        isDark -> if (useRealBlur) (glassCfg.opacity + 0.08f).coerceIn(0.22f, 0.92f) else 0.90f
+        else -> if (useRealBlur) (glassCfg.opacity + 0.14f).coerceIn(0.28f, 0.96f) else 0.95f
     }
     val fg = when {
         highlighted -> MiuixTheme.colorScheme.onPrimary
@@ -435,23 +441,18 @@ fun MiuixGlassHighlightButton(
     }
     val blurColors = BlurDefaults.blurColors(
         blendColors = listOf(BlendColorEntry(tintColor.copy(alpha = tintAlpha))),
-        saturation = 1.25f,
+        saturation = 1.28f,
     )
     val highlight = rememberDiagonalGlassHighlight(
         isDark = isDark || highlighted,
         angleDeg = glassCfg.highlightAngleDeg,
         widthDp = glassCfg.highlightWidthDp,
-        intensityMultiplier = if (highlighted) 1.3f else 1.15f,
+        intensityMultiplier = if (highlighted) 1.45f else 1.38f,
     )
     val glowColor = when {
         highlighted -> primary.copy(alpha = 0.44f)
         isDark -> Color.Black.copy(alpha = 0.50f)
-        else -> Color.Black.copy(alpha = 0.22f)
-    }
-    val hairlineRimColor = when {
-        highlighted -> Color.White.copy(alpha = 0.22f)
-        isDark -> Color.White.copy(alpha = 0.18f)
-        else -> Color.Black.copy(alpha = 0.08f)
+        else -> Color.Black.copy(alpha = 0.20f)
     }
 
     Box(
@@ -468,25 +469,19 @@ fun MiuixGlassHighlightButton(
             .clip(CircleShape)
             .then(
                 if (useRealBlur) {
-                    Modifier
-                        .textureBlur(
-                            backdrop = backdrop!!,
-                            shape = CircleShape,
-                            blurRadius = glassCfg.blurRadiusDp.coerceIn(8f, 48f),
-                            colors = blurColors,
-                            highlight = highlight,
-                        )
-                        .border(
-                            width = 0.75.dp,
-                            color = hairlineRimColor,
-                            shape = CircleShape,
-                        )
+                    Modifier.textureBlur(
+                        backdrop = backdrop!!,
+                        shape = CircleShape,
+                        blurRadius = glassCfg.blurRadiusDp.coerceIn(8f, 48f),
+                        colors = blurColors,
+                        highlight = highlight,
+                    )
                 } else {
                     Modifier
                         .background(tintColor.copy(alpha = tintAlpha))
                         .border(
-                            width = 0.85.dp,
-                            color = hairlineRimColor,
+                            width = glassCfg.highlightWidthDp.coerceIn(0.5f, 2.4f).dp,
+                            brush = diagonalFallbackBorderBrush(isDark || highlighted, glassCfg.highlightAngleDeg),
                             shape = CircleShape,
                         )
                 },
@@ -1118,9 +1113,9 @@ fun MiuixMorphingTopBar(
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .height(currentBodyHeight),
         ) {
-            // Authentic Miuix original dual parallel crossfade:
-            // 1) Compact centered title fades IN smoothly as top bar collapses
-            val smallTitleAlpha = ((progress - 0.42f) / 0.58f).coerceIn(0f, 1f)
+            // Authentic Miuix original dual parallel BLUR crossfade:
+            // 1) Compact centered title de-blurs & sharpens IN smoothly as top bar collapses
+            val smallTitleAlpha = ((progress - 0.36f) / 0.64f).coerceIn(0f, 1f)
             if (smallTitleAlpha > 0.01f) {
                 Box(
                     contentAlignment = Alignment.Center,
@@ -1139,13 +1134,19 @@ fun MiuixMorphingTopBar(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.graphicsLayer {
                             alpha = smallTitleAlpha
+                            val blurPx = (1f - smallTitleAlpha) * 8.5f * this.density
+                            renderEffect = if (blurEnabled && blurPx > 0.6f) {
+                                BlurEffect(blurPx, blurPx, TileMode.Decal)
+                            } else {
+                                null
+                            }
                         },
                     )
                 }
             }
 
-            // 2) Expanded large left-aligned title + subtitle fade OUT in parallel as content scrolls up
-            val largeTitleAlpha = (1f - progress * 1.48f).coerceIn(0f, 1f)
+            // 2) Expanded large left-aligned title + subtitle blur OUT smoothly as content scrolls up
+            val largeTitleAlpha = (1f - progress * 1.42f).coerceIn(0f, 1f)
             if (largeTitleAlpha > 0.01f) {
                 val expandedShiftPx = with(density) { (progress * 18f).dp.toPx() }
                 Column(
@@ -1155,6 +1156,12 @@ fun MiuixMorphingTopBar(
                         .graphicsLayer {
                             translationY = -expandedShiftPx
                             alpha = largeTitleAlpha
+                            val blurPx = (1f - largeTitleAlpha) * 11f * this.density
+                            renderEffect = if (blurEnabled && blurPx > 0.6f) {
+                                BlurEffect(blurPx, blurPx, TileMode.Decal)
+                            } else {
+                                null
+                            }
                         },
                 ) {
                     Text(
@@ -1197,7 +1204,10 @@ data class CapsuleNavItem(
 )
 
 /**
- * Floating HyperOS Soft-Glow Capsule Navigation Bar with crisp vector icons + Taptic Engine haptics.
+ * Android Legado-MD3 inspired Floating Spotlight Glass Capsule Bottom Bar:
+ * - Preserves full Miuix Metal frosted glass material + diagonal highlight.
+ * - Active tab glides inside a soft luminous spotlight pill showing Icon + Label.
+ * - Inactive tabs stay ultra-clean with centered minimalist Icons only.
  */
 @Composable
 fun MiuixFloatingCapsuleBottomBar(
@@ -1208,23 +1218,24 @@ fun MiuixFloatingCapsuleBottomBar(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val pillShape = RoundedCornerShape(28.dp)
+    val isDark = MiuixTheme.colorScheme.background.red < 0.3f
+    val pillShape = RoundedCornerShape(30.dp)
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .fillMaxWidth()
             .windowInsetsPadding(WindowInsets.navigationBars)
-            .padding(horizontal = 24.dp, vertical = 10.dp),
+            .padding(horizontal = 22.dp, vertical = 10.dp),
     ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
+                .height(58.dp)
                 .miuixSoftGlowSurface(
                     backdrop = backdrop,
                     shape = pillShape,
                     blurEnabled = blurEnabled,
-                    elevation = 12.dp,
+                    elevation = 14.dp,
                     highlightSize = GlassHighlightSize.BIG,
                 )
                 .padding(4.dp),
@@ -1236,13 +1247,33 @@ fun MiuixFloatingCapsuleBottomBar(
                 label = "capsuleIndicatorOffset",
             )
 
+            // Luminous Android-MD3 / HyperOS Spotlight Pill Halo behind the active tab
             Box(
                 modifier = Modifier
                     .offset(x = indicatorOffset)
                     .width(itemWidth)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            if (isDark) {
+                                listOf(
+                                    Color.White.copy(alpha = 0.14f),
+                                    MiuixTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                )
+                            } else {
+                                listOf(
+                                    Color.White.copy(alpha = 0.72f),
+                                    MiuixTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                )
+                            },
+                        ),
+                    )
+                    .border(
+                        width = 0.7.dp,
+                        color = if (isDark) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.85f),
+                        shape = RoundedCornerShape(26.dp),
+                    ),
             )
 
             Row(
@@ -1252,14 +1283,14 @@ fun MiuixFloatingCapsuleBottomBar(
                 items.forEachIndexed { index, item ->
                     val selected = index == selectedIndex
                     val scale by animateFloatAsState(
-                        targetValue = if (selected) 1.05f else 0.95f,
+                        targetValue = if (selected) 1.04f else 0.96f,
                         animationSpec = HyperOsMotion.snappySpring(),
                         label = "navItemScale",
                     )
                     val tint = if (selected) {
                         MiuixTheme.colorScheme.primary
                     } else {
-                        MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = if (isDark) 0.85f else 0.78f)
                     }
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1267,7 +1298,7 @@ fun MiuixFloatingCapsuleBottomBar(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight()
-                            .clip(RoundedCornerShape(24.dp))
+                            .clip(RoundedCornerShape(26.dp))
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
@@ -1287,15 +1318,21 @@ fun MiuixFloatingCapsuleBottomBar(
                             imageVector = item.icon,
                             contentDescription = item.label,
                             tint = tint,
-                            modifier = Modifier.size(20.dp),
+                            modifier = Modifier.size(if (selected) 19.dp else 21.dp),
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = item.label,
-                            fontSize = 10.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = tint,
-                        )
+                        AnimatedVisibility(
+                            visible = selected,
+                            enter = fadeIn(tween(180)) + expandVertically(tween(200, easing = HyperOsMotion.EaseOutQuint)),
+                            exit = fadeOut(tween(120)) + shrinkVertically(tween(160)),
+                        ) {
+                            Text(
+                                text = item.label,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tint,
+                                modifier = Modifier.padding(top = 2.dp),
+                            )
+                        }
                     }
                 }
             }

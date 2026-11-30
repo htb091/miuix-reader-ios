@@ -162,6 +162,15 @@ object AnalyzeRule {
         val rule = preRule
         if (rule.isEmpty()) return ""
 
+        // Support Legado `{{rule}}` inline template interpolation (e.g., `https://api.xxx/book/{{$.id}}` or `{{@@class.a@text}}`)
+        if ("{{" in rule && "}}" in rule && !rule.startsWith("@json:", ignoreCase = true)) {
+            val interpolated = Regex("""\{\{(.*?)\}\}""", RegexOption.DOT_MATCHES_ALL).replace(rule) { m ->
+                val inner = m.groupValues[1].trim().removePrefix("@@").trim()
+                if (inner.isEmpty()) "" else getString(content, inner, baseUrl, isUrl = false, preserveLineBreaks = false, sourceUrl = sourceUrl)
+            }.trim()
+            return if (isUrl && interpolated.isNotBlank()) AnalyzeUrl.resolveUrl(baseUrl, interpolated) else interpolated
+        }
+
         // Fallback combinator `||`
         if ("||" in rule) {
             for (branch in rule.split("||")) {
@@ -273,6 +282,23 @@ object AnalyzeRule {
                 "owntext" -> el.ownText()
                 "html" -> el.innerHtml()
                 "all" -> el.outerHtml()
+                "src" -> {
+                    // Automatically resolve lazy-loaded book covers (`data-original`, `data-src`, `data-lazy-src`, `data-echo`)
+                    val primarySrc = el.attr("src").trim()
+                    val isPlaceholder = primarySrc.isEmpty() ||
+                        primarySrc.startsWith("data:image", ignoreCase = true) ||
+                        primarySrc.contains("loading", ignoreCase = true) ||
+                        primarySrc.contains("lazyload", ignoreCase = true) ||
+                        primarySrc.contains("default", ignoreCase = true)
+                    if (!isPlaceholder) {
+                        primarySrc
+                    } else {
+                        listOf("data-original", "data-src", "data-lazy-src", "data-echo", "_src", "data-url")
+                            .firstNotNullOfOrNull { attrName ->
+                                el.attr(attrName).trim().takeIf { it.isNotBlank() && !it.startsWith("data:image", ignoreCase = true) }
+                            } ?: primarySrc
+                    }
+                }
                 else -> el.attr(extractor)
             }.takeIf { it.isNotBlank() }
         }

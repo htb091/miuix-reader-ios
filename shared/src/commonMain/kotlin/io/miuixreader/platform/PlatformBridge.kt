@@ -50,6 +50,7 @@ expect object PlatformBridge {
     fun loadString(key: String): String?
     fun currentTimeMillis(): Long
     fun decodeImageBitmap(bytes: ByteArray): ImageBitmap?
+    fun loadBundledResourceBytes(name: String, ext: String = "png"): ByteArray?
     fun renderPdfCoverThumbnail(filePath: String, maxWidthPx: Int = 300): ByteArray?
     fun inspectPdfDocument(filePath: String): PdfDocumentInfo?
     fun pickTextDocument(onPicked: (String?) -> Unit)

@@ -222,6 +222,7 @@ fun TxtReaderScreen(
         )
     }
     var currentPageInChapter by remember(book.id) { mutableIntStateOf(0) }
+    var currentChapterPageCount by remember(book.id) { mutableIntStateOf(1) }
     var targetCharOffsetOnLoad by remember(book.id) { mutableStateOf<Int?>(book.durChapterPos) }
     var jumpToLastPageOnChapterChange by remember(book.id) { mutableStateOf(false) }
     var initialAnchorResolved by remember(book.id, selectedRuleId) { mutableStateOf(initialCached != null) }
@@ -579,6 +580,7 @@ fun TxtReaderScreen(
             }
 
             LaunchedEffect(currentChapterIdx, currentPages) {
+                currentChapterPageCount = currentPages.size.coerceAtLeast(1)
                 if (currentPages.isEmpty()) return@LaunchedEffect
                 when {
                     jumpToLastPageOnChapterChange -> {
@@ -1478,7 +1480,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Clean 4-Icon Bottom Floating HUD Bar with FULL-SIZE Miuix Chapter Progress Slider & Real Glass Blur
+        // Clean 4-Icon Bottom Floating HUD Bar with Toggleable Book/Chapter Progress Slider & Equal-Height Chapter Buttons
         AnimatedVisibility(
             visible = showHud && !showTocSheet && !showSettingsSheet && !showSearchSheet && !showSwitchSourceSheet,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
@@ -1491,8 +1493,14 @@ fun TxtReaderScreen(
         ) {
             val hudText = if (palette.isDark) Color(0xFFF2F2F7) else Color(0xFF1C1C1E)
             val hudBg = if (palette.isDark) Color(0xFF24262E) else Color(0xFFFAFAFC)
+            val isChapterPageMode = settings.readerProgressBarMode == 1
             var sliderChapter by remember(currentChapterIdx) {
                 mutableFloatStateOf(currentChapterIdx.toFloat())
+            }
+            var sliderPage by remember(currentChapterIdx, currentPageInChapter, currentChapterPageCount) {
+                mutableFloatStateOf(
+                    currentPageInChapter.coerceIn(0, (currentChapterPageCount - 1).coerceAtLeast(0)).toFloat(),
+                )
             }
 
             Column(
@@ -1510,52 +1518,139 @@ fun TxtReaderScreen(
                     )
                     .padding(horizontal = 14.dp, vertical = 12.dp),
             ) {
-                // Restored original full-size Miuix chapter progress Slider!
+                // Item 9: Compact mode toggle (全书进度 / 章内进度) + live progress counter
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 2.dp, vertical = 2.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(hudText.copy(alpha = 0.08f))
+                            .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                val nextMode = if (isChapterPageMode) 0 else 1
+                                onUpdateSettings(settings.copy(readerProgressBarMode = nextMode))
+                            }
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text(
+                            text = if (isChapterPageMode) "章内进度" else "全书进度",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = "· 切换",
+                            fontSize = 10.sp,
+                            color = hudText.copy(alpha = 0.56f),
+                        )
+                    }
+
+                    val totalCh = chapters.size.coerceAtLeast(1)
+                    val safePageDisplay = (currentPageInChapter.coerceIn(0, (currentChapterPageCount - 1).coerceAtLeast(0))) + 1
+                    Text(
+                        text = if (isChapterPageMode) {
+                            "本章 $safePageDisplay / $currentChapterPageCount 页"
+                        } else {
+                            "第 ${currentChapterIdx + 1} / $totalCh 章"
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = hudText.copy(alpha = 0.72f),
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Item 9: Equal-height (28.dp) left/right chapter buttons aligned cleanly with Miuix Slider
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    ReaderIconCircleButton(
-                        icon = MiuixReaderIcons.BackChevron,
-                        contentDescription = "上一章",
-                        enabled = currentChapterIdx > 0,
-                        tint = hudText,
-                        size = 34.dp,
-                        iconSize = 17.dp,
-                    ) {
-                        if (currentChapterIdx > 0) {
-                            currentChapterIdx--
-                            currentPageInChapter = 0
-                        }
-                    }
-                    Box(modifier = Modifier.weight(1f)) {
-                        val maxRange = (chapters.size - 1).coerceAtLeast(1).toFloat()
-                        Slider(
-                            value = sliderChapter.coerceIn(0f, maxRange),
-                            onValueChange = {
-                                sliderChapter = it
-                                val idx = it.roundToInt().coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
-                                if (idx != currentChapterIdx) {
-                                    currentChapterIdx = idx
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .height(28.dp)
+                            .width(34.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(hudText.copy(alpha = if (currentChapterIdx > 0) 0.10f else 0.04f))
+                            .hyperOsPressScale(pressedScale = 0.90f, hapticOnTap = currentChapterIdx > 0) {
+                                if (currentChapterIdx > 0) {
+                                    currentChapterIdx--
                                     currentPageInChapter = 0
                                 }
                             },
-                            valueRange = 0f..maxRange,
+                    ) {
+                        Icon(
+                            imageVector = MiuixReaderIcons.BackChevron,
+                            contentDescription = "上一章",
+                            tint = hudText.copy(alpha = if (currentChapterIdx > 0) 0.92f else 0.30f),
+                            modifier = Modifier.size(15.dp),
                         )
                     }
-                    ReaderIconCircleButton(
-                        icon = MiuixReaderIcons.NextChevron,
-                        contentDescription = "下一章",
-                        enabled = currentChapterIdx < chapters.lastIndex,
-                        tint = hudText,
-                        size = 34.dp,
-                        iconSize = 17.dp,
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(28.dp),
                     ) {
-                        if (currentChapterIdx < chapters.lastIndex) {
-                            currentChapterIdx++
-                            currentPageInChapter = 0
+                        if (isChapterPageMode) {
+                            val maxPageIdx = (currentChapterPageCount - 1).coerceAtLeast(1).toFloat()
+                            Slider(
+                                value = sliderPage.coerceIn(0f, maxPageIdx),
+                                onValueChange = {
+                                    sliderPage = it
+                                    val idx = it.roundToInt().coerceIn(0, (currentChapterPageCount - 1).coerceAtLeast(0))
+                                    if (idx != currentPageInChapter) {
+                                        currentPageInChapter = idx
+                                    }
+                                },
+                                valueRange = 0f..maxPageIdx,
+                            )
+                        } else {
+                            val maxRange = (chapters.size - 1).coerceAtLeast(1).toFloat()
+                            Slider(
+                                value = sliderChapter.coerceIn(0f, maxRange),
+                                onValueChange = {
+                                    sliderChapter = it
+                                    val idx = it.roundToInt().coerceIn(0, (chapters.size - 1).coerceAtLeast(0))
+                                    if (idx != currentChapterIdx) {
+                                        currentChapterIdx = idx
+                                        currentPageInChapter = 0
+                                    }
+                                },
+                                valueRange = 0f..maxRange,
+                            )
                         }
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .height(28.dp)
+                            .width(34.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(hudText.copy(alpha = if (currentChapterIdx < chapters.lastIndex) 0.10f else 0.04f))
+                            .hyperOsPressScale(pressedScale = 0.90f, hapticOnTap = currentChapterIdx < chapters.lastIndex) {
+                                if (currentChapterIdx < chapters.lastIndex) {
+                                    currentChapterIdx++
+                                    currentPageInChapter = 0
+                                }
+                            },
+                    ) {
+                        Icon(
+                            imageVector = MiuixReaderIcons.NextChevron,
+                            contentDescription = "下一章",
+                            tint = hudText.copy(alpha = if (currentChapterIdx < chapters.lastIndex) 0.92f else 0.30f),
+                            modifier = Modifier.size(15.dp),
+                        )
                     }
                 }
 

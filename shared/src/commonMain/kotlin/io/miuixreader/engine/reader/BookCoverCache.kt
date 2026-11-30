@@ -43,8 +43,17 @@ object BookCoverCache {
 
     fun getBitmap(bookId: String): ImageBitmap? = cache[bookId]
 
+    private fun normalizeCoverUrl(url: String?): String? {
+        val raw = url?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return when {
+            raw.startsWith("//") -> "https:$raw"
+            raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true) -> raw
+            else -> null
+        }
+    }
+
     fun getCachedRemoteBitmap(url: String?): ImageBitmap? {
-        val clean = url?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) } ?: return null
+        val clean = normalizeCoverUrl(url) ?: return null
         return remoteCache[clean]
     }
 
@@ -71,35 +80,58 @@ object BookCoverCache {
     }
 
     /**
+     * Downloads raw cover image bytes (trying Referer first, then fallback without Referer if CDN rejects it).
+     */
+    suspend fun downloadRemoteCoverBytes(url: String?, referer: String? = null): ByteArray? {
+        val clean = normalizeCoverUrl(url) ?: return null
+        suspend fun fetchOnce(headers: Map<String, String>): ByteArray? =
+            suspendCancellableCoroutine { cont ->
+                PlatformBridge.httpGetBytes(
+                    urlString = clean,
+                    headers = headers,
+                    timeoutSeconds = 12.0,
+                    onResult = { data ->
+                        if (cont.isActive) cont.resume(data)
+                    },
+                )
+            }
+        val firstHeaders = if (!referer.isNullOrBlank()) mapOf("Referer" to referer) else emptyMap()
+        val first = fetchOnce(firstHeaders)
+        if (first != null && first.size in 128..(5 * 1024 * 1024)) return first
+        if (firstHeaders.isNotEmpty()) {
+            val second = fetchOnce(emptyMap())
+            if (second != null && second.size in 128..(5 * 1024 * 1024)) return second
+        }
+        return null
+    }
+
+    /**
      * Downloads (or reads from disk/memory cache) an online book cover image.
      */
-    suspend fun loadRemoteCover(url: String?, referer: String? = null): ImageBitmap? {
-        val clean = url?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) } ?: return null
-        if (clean in remoteCache) return remoteCache[clean]
+    suspend fun loadRemoteCover(
+        url: String?,
+        referer: String? = null,
+        forceRetry: Boolean = false,
+    ): ImageBitmap? {
+        val clean = normalizeCoverUrl(url) ?: return null
+        if (!forceRetry && clean in remoteCache) return remoteCache[clean]
+        if (forceRetry) remoteCache.remove(clean)
 
         // 1. Check disk cache first (instant!)
-        val diskDecoded = withContext(Dispatchers.Default) {
-            PlatformBridge.readAppDataBytes(remotePath(clean))?.let { PlatformBridge.decodeImageBitmap(it) }
-        }
-        if (diskDecoded != null) {
-            putRemoteMemory(clean, diskDecoded)
-            return diskDecoded
+        if (!forceRetry) {
+            val diskDecoded = withContext(Dispatchers.Default) {
+                PlatformBridge.readAppDataBytes(remotePath(clean))?.let { PlatformBridge.decodeImageBitmap(it) }
+            }
+            if (diskDecoded != null) {
+                putRemoteMemory(clean, diskDecoded)
+                return diskDecoded
+            }
         }
 
-        // 2. Fetch over HTTP
-        val headers = if (!referer.isNullOrBlank()) mapOf("Referer" to referer) else emptyMap()
-        val bytes = suspendCancellableCoroutine<ByteArray?> { cont ->
-            PlatformBridge.httpGetBytes(
-                urlString = clean,
-                headers = headers,
-                timeoutSeconds = 10.0,
-                onResult = { data ->
-                    if (cont.isActive) cont.resume(data)
-                },
-            )
-        }
+        // 2. Fetch over HTTP (with automatic Referer-fallback retry!)
+        val bytes = downloadRemoteCoverBytes(clean, referer)
         val decoded = withContext(Dispatchers.Default) {
-            if (bytes != null && bytes.size in 128..(4 * 1024 * 1024)) {
+            if (bytes != null) {
                 val bmp = PlatformBridge.decodeImageBitmap(bytes)
                 if (bmp != null) {
                     PlatformBridge.saveAppDataBytes(remotePath(clean), bytes)
@@ -137,8 +169,8 @@ object BookCoverCache {
             return customDecoded
         }
 
-        // 2. Check remote online book cover URL
-        val remoteUrl = book.coverUrl?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
+        // 2. Check remote online book cover URL (supports https://, http://, and // protocol-relative!)
+        val remoteUrl = normalizeCoverUrl(book.coverUrl)
         if (remoteUrl != null) {
             val remoteBmp = loadRemoteCover(remoteUrl, referer = book.originSourceUrl)
             if (remoteBmp != null) {

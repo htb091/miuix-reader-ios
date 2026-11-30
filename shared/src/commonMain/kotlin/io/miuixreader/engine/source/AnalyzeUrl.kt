@@ -27,6 +27,8 @@ object AnalyzeUrl {
     }
     private val JS_TAG_REGEX = Regex("""<js>(.*?)</js>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
     private val MUSTACHE_REGEX = Regex("""\{\{(.*?)\}\}""", RegexOption.DOT_MATCHES_ALL)
+    private val PAGE_COND_REGEX = Regex("""<([^<>]*,[^<>]*)>""")
+    private val INLINE_HEADER_REGEX = Regex("""^@Header:\s*(\{.*?\})\s*""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
 
     fun buildRequest(
         ruleUrl: String,
@@ -78,6 +80,15 @@ object AnalyzeUrl {
         }
         if (working.isEmpty()) return null
 
+        val headers = LinkedHashMap<String, String>()
+        parseJsonHeaderMap(sourceHeaderJson)?.let { headers.putAll(it) }
+
+        // Support Legado inline `@Header:{...}` prefix before URL
+        INLINE_HEADER_REGEX.find(working)?.let { m ->
+            parseJsonHeaderMap(m.groupValues[1])?.let { headers.putAll(it) }
+            working = working.substring(m.range.last + 1).trim()
+        }
+
         // Split `url,{optionsJson}` if trailing JSON option block exists
         val splitIdx = findOptionsSplitIndex(working)
         val rawUrlPart = if (splitIdx >= 0) working.substring(0, splitIdx).trim() else working
@@ -86,9 +97,6 @@ object AnalyzeUrl {
         var method = "GET"
         var rawBody: String? = null
         var charset: String? = null
-        val headers = LinkedHashMap<String, String>()
-
-        parseJsonHeaderMap(sourceHeaderJson)?.let { headers.putAll(it) }
 
         if (!rawOptionsPart.isNullOrBlank()) {
             val optObj = runCatching { lenientJson.parseToJsonElement(rawOptionsPart).jsonObject }.getOrNull()
@@ -117,9 +125,25 @@ object AnalyzeUrl {
             }
         }
 
-        val encodedKey = if (key != null) encodeQueryComponent(key) else ""
+        // Support GBK/GB2312 percent-encoding for legacy Chinese novel search endpoints via JavaScriptCore!
+        val encodedKey = if (key != null) {
+            if (charset?.contains("gb", ignoreCase = true) == true) {
+                PlatformBridge.evaluateLegadoJs(
+                    script = "java.encodeURI(key, 'gbk')",
+                    result = "",
+                    baseUrl = baseUrl,
+                    sourceUrl = sourceUrl,
+                    key = key,
+                    page = page,
+                )?.takeIf { it.isNotBlank() } ?: encodeQueryComponent(key)
+            } else {
+                encodeQueryComponent(key)
+            }
+        } else {
+            ""
+        }
         val substitutedUrl = substitutePlaceholders(
-            template = rawUrlPart,
+            template = expandPageConditionals(rawUrlPart, page),
             encodedKey = encodedKey,
             rawKey = key.orEmpty(),
             page = page,
@@ -198,6 +222,15 @@ object AnalyzeUrl {
             }
         }
         return "$origin/${segments.joinToString("/")}$querySuffix"
+    }
+
+    private fun expandPageConditionals(template: String, page: Int): String {
+        if ('<' !in template || ',' !in template) return template
+        return PAGE_COND_REGEX.replace(template) { m ->
+            val options = m.groupValues[1].split(',')
+            val idx = (page - 1).coerceAtLeast(0)
+            options.getOrElse(idx) { options.lastOrNull().orEmpty() }
+        }
     }
 
     private fun substitutePlaceholders(

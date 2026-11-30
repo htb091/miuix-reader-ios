@@ -11,6 +11,7 @@ import kotlinx.cinterop.usePinned
 import org.jetbrains.skia.Image as SkiaImage
 import platform.CoreFoundation.CFStringConvertEncodingToNSStringEncoding
 import platform.CoreGraphics.CGSizeMake
+import platform.Foundation.NSBundle
 import platform.Foundation.NSData
 import platform.Foundation.NSDate
 import platform.Foundation.NSDocumentDirectory
@@ -284,6 +285,12 @@ actual object PlatformBridge {
 
     actual fun decodeImageBitmap(bytes: ByteArray): ImageBitmap? = runCatching {
         SkiaImage.makeFromEncoded(bytes).toComposeImageBitmap()
+    }.getOrNull()
+
+    actual fun loadBundledResourceBytes(name: String, ext: String): ByteArray? = runCatching {
+        val path = NSBundle.mainBundle.pathForResource(name, ofType = ext) ?: return@runCatching null
+        val data = NSData.dataWithContentsOfFile(path) ?: return@runCatching null
+        nsDataToByteArray(data)
     }.getOrNull()
 
     actual fun renderPdfCoverThumbnail(filePath: String, maxWidthPx: Int): ByteArray? = runCatching {
