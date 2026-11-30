@@ -91,8 +91,10 @@ import io.miuixreader.ui.miuix.GlassHighlightSize
 import io.miuixreader.ui.miuix.HyperOsMotion
 import io.miuixreader.ui.miuix.LocalGlassAppearance
 import io.miuixreader.ui.miuix.MiuixFloatingCapsuleBottomBar
+import io.miuixreader.ui.miuix.RefinedBookCoverSeedHexes
 import io.miuixreader.ui.miuix.hyperOsPressScale
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
+import io.miuixreader.ui.miuix.refinedCoverColors
 import io.miuixreader.ui.sample.SampleBooks
 import io.miuixreader.ui.screens.BookshelfScreen
 import io.miuixreader.ui.screens.DiscoverScreen
@@ -115,6 +117,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
+import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.overlay.OverlayBottomSheet
@@ -210,14 +213,7 @@ private val AppJson = Json {
     encodeDefaults = true
 }
 
-private val CoverPalettePool = listOf(
-    0xFF2B6DE9,
-    0xFF2F855A,
-    0xFF805AD5,
-    0xFFDD6B20,
-    0xFFD53F8C,
-    0xFF319795,
-)
+private val CoverPalettePool = RefinedBookCoverSeedHexes
 
 private fun loadPersistedSettings(): ReaderSettings {
     val raw = PlatformBridge.loadString(PREF_KEY_SETTINGS) ?: return ReaderSettings()
@@ -696,8 +692,8 @@ fun MiuixReaderApp() {
             bookOpenAnim.animateTo(
                 targetValue = 0f,
                 animationSpec = spring(
-                    dampingRatio = 0.91f,
-                    stiffness = 115f * speedSq,
+                    dampingRatio = 0.93f,
+                    stiffness = 62f * speedSq,
                     visibilityThreshold = 0.0005f,
                 ),
             )
@@ -767,8 +763,44 @@ fun MiuixReaderApp() {
         pendingSearchBindBook = null
 
         val existing = books.firstOrNull { it.id == id }
+            ?: books.firstOrNull { b ->
+                b.isOnlineBook &&
+                    hitKey.isNotEmpty() &&
+                    BookFilenameParser.normalizedTitleKey(b.name) == hitKey
+            }
         val targetBook = if (existing != null) {
-            existing
+            if (existing.originSourceUrl != hit.sourceUrl || existing.onlineBookUrl != hit.bookUrl) {
+                val updatedRecord = PersistedOnlineBook(
+                    id = existing.id,
+                    name = existing.name,
+                    author = hit.author.ifBlank { existing.author },
+                    originSourceUrl = hit.sourceUrl,
+                    onlineBookUrl = hit.bookUrl,
+                    onlineTocUrl = hit.tocUrl,
+                    coverUrl = hit.coverUrl?.takeIf { it.isNotBlank() } ?: existing.coverUrl,
+                    coverTintHex = existing.coverTintHex,
+                    durChapterIndex = existing.durChapterIndex,
+                    durChapterPos = existing.durChapterPos,
+                    durChapterTitle = existing.durChapterTitle,
+                    totalChapters = existing.totalChapters,
+                    durChapterTime = existing.durChapterTime,
+                    readTimeMillis = existing.readTimeMillis,
+                )
+                val nextOnline = persistedOnlineBooks.filterNot { it.id == existing.id } + updatedRecord
+                persistedOnlineBooks = nextOnline
+                savePersistedOnlineBooks(nextOnline)
+                val updatedBook = existing.copy(
+                    author = updatedRecord.author,
+                    originSourceUrl = hit.sourceUrl,
+                    onlineBookUrl = hit.bookUrl,
+                    onlineTocUrl = hit.tocUrl,
+                    coverUrl = updatedRecord.coverUrl,
+                )
+                books = books.map { if (it.id == existing.id) updatedBook else it }
+                updatedBook
+            } else {
+                existing
+            }
         } else {
             val tint = matchedPlaceholder?.coverTintHex ?: CoverPalettePool[books.size % CoverPalettePool.size]
             val record = PersistedOnlineBook(
@@ -832,6 +864,45 @@ fun MiuixReaderApp() {
             launchCoverRect = liveCoverRects[targetBook.id] ?: matchedPlaceholder?.let { liveCoverRects[it.id] }
             targetOpenBookId = targetBook.id
         }
+    }
+
+    fun switchBookOnlineSource(book: LocalBook, hit: OnlineSearchBook) {
+        val nextRecord = PersistedOnlineBook(
+            id = book.id,
+            name = book.name,
+            author = hit.author.ifBlank { book.author },
+            originSourceUrl = hit.sourceUrl,
+            onlineBookUrl = hit.bookUrl,
+            onlineTocUrl = hit.tocUrl,
+            coverUrl = hit.coverUrl?.takeIf { it.isNotBlank() } ?: book.coverUrl,
+            coverTintHex = book.coverTintHex,
+            durChapterIndex = book.durChapterIndex,
+            durChapterPos = book.durChapterPos,
+            durChapterTitle = book.durChapterTitle,
+            totalChapters = book.totalChapters,
+            durChapterTime = book.durChapterTime,
+            readTimeMillis = book.readTimeMillis,
+        )
+        val nextOnline = persistedOnlineBooks.filterNot { it.id == book.id } + nextRecord
+        persistedOnlineBooks = nextOnline
+        savePersistedOnlineBooks(nextOnline)
+
+        books = books.map { item ->
+            if (item.id == book.id) {
+                item.copy(
+                    author = nextRecord.author,
+                    filePath = null,
+                    originSourceUrl = hit.sourceUrl,
+                    onlineBookUrl = hit.bookUrl,
+                    onlineTocUrl = hit.tocUrl,
+                    coverUrl = nextRecord.coverUrl,
+                    isCloudPlaceholder = false,
+                )
+            } else {
+                item
+            }
+        }
+        statusMessage = "已切换书源：${hit.sourceName}"
     }
 
     fun mergeImportedFiles(
@@ -988,7 +1059,7 @@ fun MiuixReaderApp() {
                             CapsuleNavItem("设置", MiuixReaderIcons.Settings),
                         )
                     }
-                    val sharedBackdrop = rememberLayerBackdrop()
+                    val bottomBarBackdrop = rememberLayerBackdrop()
 
                     // Layer 1: Home (Bookshelf / Stats / Settings) — HyperOS smooth scale recede (1.0 -> 0.91)
                     Box(
@@ -1041,7 +1112,7 @@ fun MiuixReaderApp() {
                                         sortMode = settings.bookshelfSortMode,
                                         blurEnabled = settings.enableSoftGlowBlur,
                                         statusMessage = statusMessage,
-                                        sharedBackdrop = sharedBackdrop,
+                                        sharedBackdrop = null,
                                         hiddenBookId = presentedBookId,
                                         onBookCoverRectChanged = { id, rect ->
                                             val p = bookOpenAnim.value
@@ -1108,9 +1179,10 @@ fun MiuixReaderApp() {
 
                                     1 -> DiscoverScreen(
                                         sources = bookSources,
+                                        shelfBooks = books,
                                         settings = settings,
                                         isLandscape16x9 = isLandscape16x9,
-                                        sharedBackdrop = sharedBackdrop,
+                                        sharedBackdrop = null,
                                         autoSearchKeyword = discoverAutoSearchKeyword,
                                         autoSearchToken = discoverAutoSearchToken,
                                         bindingCloudBookName = pendingSearchBindBook?.name,
@@ -1140,19 +1212,22 @@ fun MiuixReaderApp() {
                                         onAddOnlineBookToShelf = { hit, openNow ->
                                             addOnlineBookToShelf(hit, openImmediately = openNow)
                                         },
+                                        onRemoveBookFromShelf = { book ->
+                                            deleteBook(book)
+                                        },
                                     )
 
                                     2 -> StatsScreen(
                                         books = books,
                                         blurEnabled = settings.enableSoftGlowBlur,
                                         isLandscape16x9 = isLandscape16x9,
-                                        sharedBackdrop = sharedBackdrop,
+                                        sharedBackdrop = null,
                                     )
 
                                     else -> SettingsScreen(
                                         settings = settings,
                                         isLandscape16x9 = isLandscape16x9,
-                                        sharedBackdrop = sharedBackdrop,
+                                        sharedBackdrop = null,
                                         webDavStatusSummary = webDavStatusSummary,
                                         isWebDavSyncing = isWebDavSyncing,
                                         onUpdateSettings = { updateSettings(it) },
@@ -1212,19 +1287,35 @@ fun MiuixReaderApp() {
                                 HyperOsGlassSideRail(
                                     items = navItems,
                                     selectedIndex = selectedTab,
-                                    backdrop = sharedBackdrop,
+                                    backdrop = bottomBarBackdrop,
                                     blurEnabled = settings.enableSoftGlowBlur,
                                     onSelect = { selectedTab = it },
                                 )
-                                tabContent(Modifier.weight(1f).fillMaxHeight())
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .layerBackdrop(bottomBarBackdrop)
+                                        .background(MiuixTheme.colorScheme.background),
+                                ) {
+                                    tabContent(Modifier.fillMaxSize())
+                                }
                             }
                         } else {
                             Box(modifier = Modifier.fillMaxSize()) {
-                                tabContent(Modifier.fillMaxSize())
+                                // Direct sibling backdrop locks bottom-bar blur 1:1 with live scrolling content
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .layerBackdrop(bottomBarBackdrop)
+                                        .background(MiuixTheme.colorScheme.background),
+                                ) {
+                                    tabContent(Modifier.fillMaxSize())
+                                }
                                 MiuixFloatingCapsuleBottomBar(
                                     items = navItems,
                                     selectedIndex = selectedTab,
-                                    backdrop = sharedBackdrop,
+                                    backdrop = bottomBarBackdrop,
                                     blurEnabled = settings.enableSoftGlowBlur,
                                     onSelect = { selectedTab = it },
                                     modifier = Modifier.align(Alignment.BottomCenter),
@@ -1266,7 +1357,7 @@ fun MiuixReaderApp() {
                                     .then(
                                         if (settings.enableSoftGlowBlur) {
                                             Modifier.textureBlur(
-                                                backdrop = sharedBackdrop,
+                                                backdrop = bottomBarBackdrop,
                                                 shape = RectangleShape,
                                                 blurRadius = 24f,
                                                 colors = scrimColors,
@@ -1387,6 +1478,10 @@ fun MiuixReaderApp() {
                                         deferLoading = isOpeningAnim,
                                         onlineBookSource = presentedBook.originSourceUrl?.let { srcUrl ->
                                             bookSources.firstOrNull { it.bookSourceUrl == srcUrl }
+                                        },
+                                        allBookSources = bookSources,
+                                        onSwitchOnlineSource = { hit ->
+                                            switchBookOnlineSource(presentedBook, hit)
                                         },
                                         onUpdateSettings = { updateSettings(it) },
                                         onProgressChanged = { chIdx, charOffset, chTitle, total, userMoved ->
@@ -1721,7 +1816,9 @@ private fun FlyingBookCoverCard(
     book: LocalBook,
     modifier: Modifier = Modifier,
 ) {
-    val baseTint = Color(book.coverTintHex)
+    val (coverTopColor, coverBottomColor) = remember(book.coverTintHex, book.id) {
+        refinedCoverColors(book.coverTintHex, book.id)
+    }
     val coverShape = RoundedCornerShape(13.dp)
     val coverBitmap = remember(book.id) { BookCoverCache.getBitmap(book.id) }
     Box(
@@ -1729,14 +1826,26 @@ private fun FlyingBookCoverCard(
             .clip(coverShape)
             .background(
                 Brush.linearGradient(
-                    listOf(
-                        baseTint,
-                        baseTint.copy(alpha = 0.88f),
-                        baseTint.copy(alpha = 0.76f),
-                    ),
+                    listOf(coverTopColor, coverBottomColor),
                 ),
             ),
     ) {
+        if (coverBitmap == null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .padding(start = 7.dp)
+                    .width(1.dp)
+                    .background(Color.White.copy(alpha = 0.10f)),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .padding(start = 8.dp)
+                    .width(1.dp)
+                    .background(Color.Black.copy(alpha = 0.16f)),
+            )
+        }
         if (coverBitmap != null) {
             Image(
                 bitmap = coverBitmap,
@@ -1761,15 +1870,55 @@ private fun FlyingBookCoverCard(
                 .fillMaxSize()
                 .padding(8.dp),
         ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.align(Alignment.TopStart),
+            ) {
+                if (book.isPinned) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.Black.copy(alpha = 0.36f))
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = "顶",
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White,
+                        )
+                    }
+                }
+                if (book.isFavorite) {
+                    Icon(
+                        imageVector = MiuixReaderIcons.StarFilled,
+                        contentDescription = "已收藏",
+                        tint = Color(0xFFFFD166),
+                        modifier = Modifier.size(13.dp),
+                    )
+                }
+            }
+
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Color.Black.copy(alpha = 0.32f))
+                    .background(
+                        when {
+                            book.isCloudPlaceholder -> Color(0xFF0A84FF).copy(alpha = 0.78f)
+                            book.isOnlineBook -> Color(0xFF10B981).copy(alpha = 0.82f)
+                            else -> Color.Black.copy(alpha = 0.34f)
+                        },
+                    )
                     .padding(horizontal = 5.dp, vertical = 2.dp),
             ) {
                 Text(
-                    text = book.format.badge,
+                    text = when {
+                        book.isCloudPlaceholder -> "云端"
+                        book.isOnlineBook -> "在线"
+                        else -> book.format.badge
+                    },
                     fontSize = 9.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,

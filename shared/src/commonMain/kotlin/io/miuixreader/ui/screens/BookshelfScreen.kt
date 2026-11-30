@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -74,6 +75,7 @@ import io.miuixreader.ui.miuix.MiuixGlassHighlightButton
 import io.miuixreader.ui.miuix.MiuixGlassListPopup
 import io.miuixreader.ui.miuix.MiuixMorphingTopBar
 import io.miuixreader.ui.miuix.MiuixSegmentedTabs
+import io.miuixreader.ui.miuix.refinedCoverColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Card
@@ -348,7 +350,7 @@ fun BookshelfScreen(
                         contentDescription = "导入本地书籍",
                         backdrop = localBackdrop,
                         blurEnabled = blurEnabled,
-                        highlighted = true,
+                        highlighted = false,
                         onClick = {
                             showSortPopup = false
                             onImportBook()
@@ -478,7 +480,9 @@ private fun BookGridItem(
     onLongClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val baseTint = Color(book.coverTintHex)
+    val (coverTopColor, coverBottomColor) = remember(book.coverTintHex, book.id) {
+        refinedCoverColors(book.coverTintHex, book.id)
+    }
     val coverShape = RoundedCornerShape(13.dp)
     var coverBounds by remember { mutableStateOf<Rect?>(null) }
     var coverBitmap by remember(book.id, book.filePath) {
@@ -524,20 +528,33 @@ private fun BookGridItem(
                 .shadow(
                     elevation = 7.dp,
                     shape = coverShape,
-                    ambientColor = baseTint.copy(alpha = 0.30f),
-                    spotColor = Color.Black.copy(alpha = 0.22f),
+                    ambientColor = Color.Black.copy(alpha = 0.24f),
+                    spotColor = Color.Black.copy(alpha = 0.24f),
                 )
                 .clip(coverShape)
                 .background(
                     Brush.linearGradient(
-                        listOf(
-                            baseTint,
-                            baseTint.copy(alpha = 0.88f),
-                            baseTint.copy(alpha = 0.76f),
-                        ),
+                        listOf(coverTopColor, coverBottomColor),
                     ),
                 ),
         ) {
+            if (coverBitmap == null) {
+                // Subtle hardcover linen book-spine crease
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .padding(start = 7.dp)
+                        .width(1.dp)
+                        .background(Color.White.copy(alpha = 0.10f)),
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .padding(start = 8.dp)
+                        .width(1.dp)
+                        .background(Color.Black.copy(alpha = 0.16f)),
+                )
+            }
             if (coverBitmap != null) {
                 Image(
                     bitmap = coverBitmap!!,
@@ -710,7 +727,9 @@ private fun BookListItem(
     onClick: (Rect?) -> Unit,
     onLongClick: () -> Unit,
 ) {
-    val baseTint = Color(book.coverTintHex)
+    val (coverTopColor, coverBottomColor) = remember(book.coverTintHex, book.id) {
+        refinedCoverColors(book.coverTintHex, book.id)
+    }
     var thumbBounds by remember { mutableStateOf<Rect?>(null) }
     var coverBitmap by remember(book.id, book.filePath) {
         mutableStateOf<ImageBitmap?>(BookCoverCache.getBitmap(book.id))
@@ -761,7 +780,7 @@ private fun BookListItem(
                     }
                     .shadow(4.dp, RoundedCornerShape(9.dp))
                     .clip(RoundedCornerShape(9.dp))
-                    .background(baseTint),
+                    .background(Brush.linearGradient(listOf(coverTopColor, coverBottomColor))),
             ) {
                 if (coverBitmap != null) {
                     Image(
@@ -772,7 +791,11 @@ private fun BookListItem(
                     )
                 } else {
                     Text(
-                        text = if (book.isCloudPlaceholder) "云端" else book.format.badge,
+                        text = when {
+                            book.isCloudPlaceholder -> "云端"
+                            book.isOnlineBook -> "在线"
+                            else -> book.format.badge
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                         color = Color.White,

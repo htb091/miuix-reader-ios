@@ -336,7 +336,71 @@ object BookSourceEngine {
     }
 
     fun loadCachedChapterText(cacheKey: String, chapterIndex: Int): String? =
-        PlatformBridge.readAppDataFile("cache/$cacheKey/ch_$chapterIndex.txt")?.takeIf { it.isNotBlank() }
+        PlatformBridge.readAppDataFile("cache/$cacheKey/ch_$chapterIndex.txt")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { cleanChapterHtmlToText(it) }
+            ?.takeIf { it.isNotBlank() }
+
+    /**
+     * Sanitizes raw chapter output from `@html`, `@textNodes`, or JS sources (aligned with Legado's
+     * `HtmlFormatter` + `ContentProcessor`): strips `<br></br>`, `<script>`, malformed URL tags like
+     * `<http://... 39="">`, scraped site UI boilerplate, and decodes all HTML entities cleanly.
+     */
+    fun cleanChapterHtmlToText(raw: String): String {
+        if (raw.isBlank()) return ""
+        var text = raw
+            .replace("\r\n", "\n")
+            .replace('\r', '\n')
+
+        // 1. Strip script / style / select / comment / noscript blocks completely
+        text = text
+            .replace(Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL), "")
+            .replace(Regex("""<script\b[^>]*>.*?</script>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+            .replace(Regex("""<style\b[^>]*>.*?</style>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+            .replace(Regex("""<noscript\b[^>]*>.*?</noscript>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+            .replace(Regex("""<select\b[^>]*>.*?</select>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+
+        // 2. Convert line-break & block tags (`<br>`, `</br>`, `<br/>`, `<p>`, `</div>`, etc.) to newlines
+        text = text.replace(
+            Regex("""</?\s*(?:br|hr)\b[^>]*/?>|</?(?:p|div|h[1-6]|li|blockquote|tr|section|article)\b[^>]*>""", RegexOption.IGNORE_CASE),
+            "\n",
+        )
+
+        // 3. Strip any remaining HTML tags or malformed angle-bracket URLs like `<http://www.39txt.com/... 39="">`
+        text = text.replace(Regex("""<[^>]{1,400}>"""), "")
+
+        // 4. Decode HTML entities (also handles double-encoded `&amp;nbsp;` / `&lt;br&gt;`)
+        text = HtmlDomParser.decodeHtmlEntities(text)
+        if ('<' in text && Regex("""</?(?:br|p|div)\b""", RegexOption.IGNORE_CASE).containsMatchIn(text)) {
+            text = text
+                .replace(Regex("""</?\s*(?:br|hr)\b[^>]*/?>|</?(?:p|div)\b[^>]*>""", RegexOption.IGNORE_CASE), "\n")
+                .replace(Regex("""<[^>]{1,400}>"""), "")
+            text = HtmlDomParser.decodeHtmlEntities(text)
+        }
+
+        // 5. Remove common scraped site JS-boilerplate tokens (e.g., piaotian `getmode;`, `selectcolors;`, `gundong;getfont;`)
+        val siteNoiseRegex = Regex(
+            """\b(?:getmode|selectcolors|gundong|getfont|show_style|readx)\s*;?""",
+            RegexOption.IGNORE_CASE,
+        )
+        val noiseLineRegex = Regex(
+            """^(?:选择背景颜|选择字体大小|最新章节[,，\s]*正文|正文$|手机阅读|请记住本书首发域名|天才一秒记住|笔趣阁|飘天文学)""",
+        )
+
+        return text.lineSequence()
+            .map { line ->
+                line.replace('\u00A0', ' ')
+                    .replace('\u3000', ' ')
+                    .replace(siteNoiseRegex, "")
+                    .replace(Regex("""[ \t]{2,}"""), " ")
+                    .trim()
+            }
+            .filter { line ->
+                line.isNotEmpty() &&
+                    !(line.length < 40 && noiseLineRegex.containsMatchIn(line))
+            }
+            .joinToString("\n")
+    }
 
     suspend fun fetchChapterContent(
         source: LegadoBookSource,
@@ -390,11 +454,7 @@ object BookSourceEngine {
             currentUrl = nextUrl
         }
 
-        val combined = pages.joinToString("\n")
-            .lineSequence()
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString("\n")
+        val combined = cleanChapterHtmlToText(pages.joinToString("\n"))
 
         if (combined.isBlank()) {
             return@withContext Result.failure(IllegalStateException("未解析到本章正文，请检查网络或尝试换源"))

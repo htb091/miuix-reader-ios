@@ -96,20 +96,24 @@ fun StatsScreen(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .layerBackdrop(backdrop)
-                .background(MiuixTheme.colorScheme.background)
-                .verticalScroll(scrollState)
-                .padding(
-                    start = 12.dp,
-                    end = 12.dp,
-                    top = statusBarTopDp + 94.dp,
-                    bottom = if (isLandscape16x9) 24.dp else 110.dp,
-                ),
+                .background(MiuixTheme.colorScheme.background),
         ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState)
+                    .padding(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = statusBarTopDp + 94.dp,
+                        bottom = if (isLandscape16x9) 24.dp else 110.dp,
+                    ),
+            ) {
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxWidth(),
@@ -148,6 +152,7 @@ fun StatsScreen(
                         color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                     )
                 }
+            }
             }
         }
 
@@ -232,20 +237,24 @@ fun SettingsScreen(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        Column(
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .layerBackdrop(backdrop)
-                .background(MiuixTheme.colorScheme.background)
-                .verticalScroll(scrollState)
-                .padding(
-                    start = 12.dp,
-                    end = 12.dp,
-                    top = statusBarTopDp + 94.dp,
-                    bottom = if (isLandscape16x9) 24.dp else 110.dp,
-                ),
+                .background(MiuixTheme.colorScheme.background),
         ) {
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(scrollState)
+                    .padding(
+                        start = 12.dp,
+                        end = 12.dp,
+                        top = statusBarTopDp + 94.dp,
+                        bottom = if (isLandscape16x9) 24.dp else 110.dp,
+                    ),
+            ) {
             SectionLabel("外观与交互动效")
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column {
@@ -338,19 +347,20 @@ fun SettingsScreen(
                     )
                     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                         Text(
-                            text = "Miuix Reader · iOS 16 (v1.3.0 S2 JavaScriptCore 书源版)",
+                            text = "Miuix Reader · iOS 16 (v1.4.0 全功能体验优化版)",
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = MiuixTheme.colorScheme.onSurface,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "全格式支持 TXT / EPUB 2&3 / Apple PDFKit，内置 Apple JavaScriptCore 原生 Legado JS 书源运行时与备份在线书原地直连。",
+                            text = "聚合去重搜书、半幅详情弹窗、阅读页快捷换源、目录滑块与精装莫兰迪封面；支持 TXT / EPUB / PDFKit 与 JavaScriptCore 书源运行时。",
                             fontSize = 12.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
                     }
                 }
+            }
             }
         }
 

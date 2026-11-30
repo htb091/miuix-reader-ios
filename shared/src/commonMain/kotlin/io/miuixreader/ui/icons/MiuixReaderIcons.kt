@@ -297,4 +297,39 @@ object MiuixReaderIcons {
             }
         }
     }
+
+    val SwitchSource: ImageVector by lazy {
+        strokeIcon("SwitchSource") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(9.5f, 7.5f)
+                lineTo(4.5f, 12f)
+                lineTo(9.5f, 16.5f)
+                moveTo(14.5f, 7.5f)
+                lineTo(19.5f, 12f)
+                lineTo(14.5f, 16.5f)
+            }
+        }
+    }
+
+    val Refresh: ImageVector by lazy {
+        strokeIcon("Refresh") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 2.0f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(19.5f, 12f)
+                arcTo(7.5f, 7.5f, 0f, true, true, 17.3f, 6.7f)
+                moveTo(19.5f, 4.5f)
+                verticalLineTo(8.5f)
+                horizontalLineTo(15.5f)
+            }
+        }
+    }
 }

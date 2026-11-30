@@ -414,33 +414,38 @@ fun MiuixGlassHighlightButton(
 
     val tintColor = when {
         highlighted -> primary
-        isDark -> Color(0xFF3A3D47)
+        isDark -> Color(0xFF3E424D)
         else -> Color.White
     }
     val tintAlpha = when {
-        highlighted -> if (useRealBlur) (glassCfg.opacity + 0.30f).coerceIn(0.72f, 0.95f) else 0.96f
-        isDark -> if (useRealBlur) (glassCfg.opacity + 0.12f).coerceIn(0.32f, 0.92f) else 0.88f
-        else -> if (useRealBlur) (glassCfg.opacity + 0.22f).coerceIn(0.45f, 0.94f) else 0.94f
+        highlighted -> if (useRealBlur) (glassCfg.opacity + 0.34f).coerceIn(0.78f, 0.96f) else 0.98f
+        isDark -> if (useRealBlur) (glassCfg.opacity + 0.24f).coerceIn(0.76f, 0.92f) else 0.92f
+        else -> if (useRealBlur) (glassCfg.opacity + 0.34f).coerceIn(0.88f, 0.97f) else 0.98f
     }
     val fg = when {
         highlighted -> MiuixTheme.colorScheme.onPrimary
-        isDark -> Color(0xFFF5F6FA)
-        else -> Color(0xFF1A1C22)
+        isDark -> Color(0xFFF8F9FC)
+        else -> Color(0xFF111318)
     }
     val blurColors = BlurDefaults.blurColors(
         blendColors = listOf(BlendColorEntry(tintColor.copy(alpha = tintAlpha))),
-        saturation = 1.3f,
+        saturation = 1.25f,
     )
     val highlight = rememberDiagonalGlassHighlight(
         isDark = isDark || highlighted,
         angleDeg = glassCfg.highlightAngleDeg,
         widthDp = glassCfg.highlightWidthDp,
-        intensityMultiplier = if (highlighted) 1.3f else 1.18f,
+        intensityMultiplier = if (highlighted) 1.3f else 1.15f,
     )
-    val glowColor = if (highlighted) {
-        primary.copy(alpha = 0.42f)
-    } else {
-        Color.Black.copy(alpha = if (isDark) 0.42f else 0.14f)
+    val glowColor = when {
+        highlighted -> primary.copy(alpha = 0.44f)
+        isDark -> Color.Black.copy(alpha = 0.50f)
+        else -> Color.Black.copy(alpha = 0.22f)
+    }
+    val hairlineRimColor = when {
+        highlighted -> Color.White.copy(alpha = 0.22f)
+        isDark -> Color.White.copy(alpha = 0.18f)
+        else -> Color.Black.copy(alpha = 0.08f)
     }
 
     Box(
@@ -449,7 +454,7 @@ fun MiuixGlassHighlightButton(
             .size(size)
             .hyperOsPressScale(pressedScale = 0.90f, hapticOnTap = true, onClick = onClick)
             .shadow(
-                elevation = if (highlighted) 9.dp else 6.dp,
+                elevation = if (highlighted) 11.dp else 10.dp,
                 shape = CircleShape,
                 ambientColor = glowColor,
                 spotColor = glowColor,
@@ -457,19 +462,25 @@ fun MiuixGlassHighlightButton(
             .clip(CircleShape)
             .then(
                 if (useRealBlur) {
-                    Modifier.textureBlur(
-                        backdrop = backdrop!!,
-                        shape = CircleShape,
-                        blurRadius = glassCfg.blurRadiusDp.coerceIn(8f, 48f),
-                        colors = blurColors,
-                        highlight = highlight,
-                    )
+                    Modifier
+                        .textureBlur(
+                            backdrop = backdrop!!,
+                            shape = CircleShape,
+                            blurRadius = glassCfg.blurRadiusDp.coerceIn(8f, 48f),
+                            colors = blurColors,
+                            highlight = highlight,
+                        )
+                        .border(
+                            width = 0.75.dp,
+                            color = hairlineRimColor,
+                            shape = CircleShape,
+                        )
                 } else {
                     Modifier
                         .background(tintColor.copy(alpha = tintAlpha))
                         .border(
-                            width = glassCfg.highlightWidthDp.coerceIn(0.5f, 2.2f).dp,
-                            brush = diagonalFallbackBorderBrush(isDark || highlighted, glassCfg.highlightAngleDeg),
+                            width = 0.85.dp,
+                            color = hairlineRimColor,
                             shape = CircleShape,
                         )
                 },
@@ -1284,4 +1295,41 @@ fun MiuixFloatingCapsuleBottomBar(
             }
         }
     }
+}
+
+/**
+ * Curated 100%-opaque low-saturation editorial cloth-bound hardcover palettes.
+ * Full opacity guarantees zero dark bleed-through during Reader close animations.
+ */
+val RefinedBookCoverPalettes: List<Pair<Color, Color>> = listOf(
+    Color(0xFF314458) to Color(0xFF1F2D3D), // Deep Slate Navy
+    Color(0xFF374E47) to Color(0xFF243631), // Muted Pine Sage
+    Color(0xFF56453C) to Color(0xFF3B2E27), // Warm Walnut
+    Color(0xFF4D4257) to Color(0xFF342B3C), // Dusk Mauve
+    Color(0xFF5D3840) to Color(0xFF41242B), // Muted Burgundy
+    Color(0xFF414952) to Color(0xFF2B3138), // Graphite Bronze
+)
+
+val RefinedBookCoverSeedHexes: List<Long> = listOf(
+    0xFF314458,
+    0xFF374E47,
+    0xFF56453C,
+    0xFF4D4257,
+    0xFF5D3840,
+    0xFF414952,
+)
+
+fun refinedCoverColors(seedHex: Long, bookKey: String): Pair<Color, Color> {
+    val directIdx = RefinedBookCoverSeedHexes.indexOf(seedHex)
+    if (directIdx >= 0) return RefinedBookCoverPalettes[directIdx]
+    val legacyIdx = when (seedHex) {
+        0xFF2B6DE9 -> 0
+        0xFF2F855A -> 1
+        0xFFDD6B20 -> 2
+        0xFF805AD5 -> 3
+        0xFFD53F8C -> 4
+        0xFF319795 -> 5
+        else -> kotlin.math.abs(bookKey.hashCode()) % RefinedBookCoverPalettes.size
+    }
+    return RefinedBookCoverPalettes[legacyIdx]
 }

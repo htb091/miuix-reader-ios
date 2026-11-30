@@ -94,6 +94,7 @@ import io.miuixreader.engine.reader.ReaderTransitionMode
 import io.miuixreader.engine.reader.ReaderTurnDirection
 import io.miuixreader.engine.reader.TextPaginator
 import io.miuixreader.engine.source.BookSourceEngine
+import io.miuixreader.engine.sync.BookFilenameParser
 import io.miuixreader.engine.sync.ChapterTitleMatcher
 import io.miuixreader.engine.txt.LegadoTxtTocEngine
 import io.miuixreader.model.BookChapter
@@ -102,6 +103,7 @@ import io.miuixreader.model.LegadoBookSource
 import io.miuixreader.model.LegadoTxtTocRule
 import io.miuixreader.model.LocalBook
 import io.miuixreader.model.OnlineChapter
+import io.miuixreader.model.OnlineSearchBook
 import io.miuixreader.platform.PlatformBridge
 import io.miuixreader.ui.icons.MiuixReaderIcons
 import io.miuixreader.ui.miuix.GlassHighlightSize
@@ -113,6 +115,7 @@ import io.miuixreader.ui.miuix.miuixSoftGlowSurface
 import io.miuixreader.ui.theme.ReaderSettings
 import io.miuixreader.ui.theme.ReadingPalette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -152,6 +155,8 @@ fun TxtReaderScreen(
     isLandscape16x9: Boolean,
     deferLoading: Boolean = false,
     onlineBookSource: LegadoBookSource? = null,
+    allBookSources: List<LegadoBookSource> = emptyList(),
+    onSwitchOnlineSource: (OnlineSearchBook) -> Unit = {},
     onUpdateSettings: (ReaderSettings) -> Unit,
     onProgressChanged: (chapterIndex: Int, charOffset: Int, chapterTitle: String, totalChapters: Int, userMoved: Boolean) -> Unit,
     onBack: () -> Unit,
@@ -218,11 +223,24 @@ fun TxtReaderScreen(
     }
     var initialEmittedPos by remember(book.id) { mutableStateOf<Pair<Int, Int>?>(null) }
 
-    LaunchedEffect(book.id, book.filePath, selectedRuleId, deferLoading, onlineBookSource?.bookSourceUrl) {
+    LaunchedEffect(
+        book.id,
+        book.filePath,
+        selectedRuleId,
+        deferLoading,
+        onlineBookSource?.bookSourceUrl,
+        book.onlineBookUrl,
+        book.onlineTocUrl,
+    ) {
         if (isOnlineMode) {
             if (deferLoading) return@LaunchedEffect
+            val previousTitle = parseResult?.chapters?.getOrNull(currentChapterIdx)?.title
+                ?.takeIf { it.isNotBlank() } ?: book.durChapterTitle
+            val previousIdx = currentChapterIdx
             isLoadingBook = true
             onlineError = null
+            onlineChapterTexts.clear()
+            onlineContentVersion++
             // 1. Try instant local TOC cache first
             val cachedToc = withContext(Dispatchers.Default) {
                 BookSourceEngine.loadCachedToc(onlineCacheKey)
@@ -263,9 +281,10 @@ fun TxtReaderScreen(
                 initialAnchorResolved = true
                 currentChapterIdx = ChapterTitleMatcher.resolveChapterIndex(
                     chapters = mapped,
-                    fallbackIndex = book.durChapterIndex,
-                    targetTitle = book.durChapterTitle,
+                    fallbackIndex = previousIdx,
+                    targetTitle = previousTitle,
                 )
+                currentPageInChapter = 0
             } else {
                 val errBody = onlineError ?: "未能拉取在线目录"
                 fullText = errBody
@@ -312,7 +331,7 @@ fun TxtReaderScreen(
     }
 
     // Online chapter fetcher + automatic next-3-chapter pre-cache (0ms instant page turns!)
-    LaunchedEffect(isOnlineMode, currentChapterIdx, onlineChapters.size, onlineBookSource?.bookSourceUrl) {
+    LaunchedEffect(isOnlineMode, currentChapterIdx, onlineChapters.size, onlineBookSource?.bookSourceUrl, onlineCacheKey) {
         if (!isOnlineMode || onlineChapters.isEmpty()) return@LaunchedEffect
         val src = onlineBookSource ?: return@LaunchedEffect
         val indicesToLoad = buildList {
@@ -364,6 +383,11 @@ fun TxtReaderScreen(
     var showTocSheet by remember { mutableStateOf(false) }
     var showSearchSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showSwitchSourceSheet by remember { mutableStateOf(false) }
+    var switchSourceSearching by remember { mutableStateOf(false) }
+    var switchSourceCandidates by remember(book.id) { mutableStateOf<List<OnlineSearchBook>>(emptyList()) }
+    var switchSourceHint by remember(book.id) { mutableStateOf<String?>(null) }
+    var switchSourceJob by remember { mutableStateOf<Job?>(null) }
     var autoPageRunning by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
 
@@ -1227,8 +1251,8 @@ fun TxtReaderScreen(
                     )
                 }
 
-                Column(
-                    verticalArrangement = Arrangement.Center,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .weight(1f)
                         .height(44.dp)
@@ -1241,30 +1265,55 @@ fun TxtReaderScreen(
                             elevation = 10.dp,
                             highlightSize = GlassHighlightSize.MIDDLE,
                         )
-                        .padding(horizontal = 16.dp),
+                        .padding(start = 16.dp, end = 8.dp),
                 ) {
-                    Text(
-                        text = book.name,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = hudText,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = currentChapterTitle,
-                        fontSize = 11.sp,
-                        color = hudText.copy(alpha = 0.68f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column(
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = book.name,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = hudText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = currentChapterTitle,
+                            fontSize = 11.sp,
+                            color = hudText.copy(alpha = 0.68f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (book.isOnlineBook || allBookSources.isNotEmpty()) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.14f))
+                                .hyperOsPressScale(pressedScale = 0.92f, hapticOnTap = true) {
+                                    showSwitchSourceSheet = true
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text(
+                                text = "换源",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                 }
             }
         }
 
         // Clean 4-Icon Bottom Floating HUD Bar with FULL-SIZE Miuix Chapter Progress Slider & Real Glass Blur
         AnimatedVisibility(
-            visible = showHud && !showTocSheet && !showSettingsSheet && !showSearchSheet,
+            visible = showHud && !showTocSheet && !showSettingsSheet && !showSearchSheet && !showSwitchSourceSheet,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
                 slideInVertically(tween(280, easing = HyperOsMotion.EaseOutQuint)) { it / 2 },
             exit = fadeOut(tween(160)) +
@@ -1938,7 +1987,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Full-Height TOC OverlayBottomSheet
+        // Full-Height TOC OverlayBottomSheet with Miuix Quick-Scrub Slider & Reverse Toggle
         OverlayBottomSheet(
             show = showTocSheet,
             title = "目录 · 共 ${chapters.size} 章",
@@ -1946,49 +1995,363 @@ fun TxtReaderScreen(
             defaultWindowInsetsPadding = false,
             onDismissRequest = { showTocSheet = false },
         ) {
+            var tocReversed by remember(book.id) { mutableStateOf(false) }
+            val displayChapters = remember(chapters, tocReversed) {
+                if (tocReversed) chapters.asReversed() else chapters
+            }
+            val currentDisplayPos = remember(displayChapters, currentChapterIdx) {
+                displayChapters.indexOfFirst { it.index == currentChapterIdx }.coerceAtLeast(0)
+            }
             val tocListState = rememberLazyListState(
-                initialFirstVisibleItemIndex = (currentChapterIdx - 3).coerceAtLeast(0),
+                initialFirstVisibleItemIndex = (currentDisplayPos - 3).coerceAtLeast(0),
             )
-            LazyColumn(
-                state = tocListState,
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-                contentPadding = PaddingValues(top = 4.dp, bottom = navBarBottomDp + 28.dp),
+            var tocSliderPos by remember(chapters.size, tocReversed) {
+                mutableFloatStateOf(currentDisplayPos.toFloat())
+            }
+            LaunchedEffect(tocListState.firstVisibleItemIndex) {
+                if (displayChapters.isNotEmpty()) {
+                    tocSliderPos = tocListState.firstVisibleItemIndex
+                        .coerceIn(0, displayChapters.lastIndex)
+                        .toFloat()
+                }
+            }
+
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(if (isLandscape16x9) 0.76f else 0.68f),
+                    .fillMaxHeight(if (isLandscape16x9) 0.78f else 0.72f),
             ) {
-                items(chapters, key = { it.index }) { chapter ->
-                    val isCurrent = chapter.index == currentChapterIdx
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                ) {
+                    Text(
+                        text = "当前：第 ${currentChapterIdx + 1} / ${chapters.size.coerceAtLeast(1)} 章",
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (isCurrent) MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                else Color.Transparent,
-                            )
-                            .clickable {
-                                PlatformBridge.hapticLight()
-                                currentChapterIdx = chapter.index
-                                currentPageInChapter = 0
-                                showTocSheet = false
-                                showHud = false
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MiuixTheme.colorScheme.surfaceContainer)
+                            .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                coroutineScope.launch {
+                                    tocListState.scrollToItem((currentDisplayPos - 2).coerceAtLeast(0))
+                                }
                             }
-                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
                     ) {
                         Text(
-                            text = chapter.title,
-                            fontSize = 14.sp,
-                            fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (isCurrent) {
-                                MiuixTheme.colorScheme.primary
-                            } else {
-                                MiuixTheme.colorScheme.onSurface
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            text = "回当前章",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MiuixTheme.colorScheme.primary,
                         )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MiuixTheme.colorScheme.surfaceContainer)
+                            .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                tocReversed = !tocReversed
+                            }
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                    ) {
+                        Text(
+                            text = if (tocReversed) "倒序" else "正序",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MiuixTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    state = tocListState,
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    contentPadding = PaddingValues(top = 2.dp, bottom = 10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    items(displayChapters, key = { it.index }) { chapter ->
+                        val isCurrent = chapter.index == currentChapterIdx
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (isCurrent) MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                    else Color.Transparent,
+                                )
+                                .clickable {
+                                    PlatformBridge.hapticLight()
+                                    currentChapterIdx = chapter.index
+                                    currentPageInChapter = 0
+                                    showTocSheet = false
+                                    showHud = false
+                                }
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                        ) {
+                            Text(
+                                text = chapter.title,
+                                fontSize = 14.sp,
+                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isCurrent) {
+                                    MiuixTheme.colorScheme.primary
+                                } else {
+                                    MiuixTheme.colorScheme.onSurface
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                if (displayChapters.size > 1) {
+                    val maxSlider = (displayChapters.size - 1).coerceAtLeast(1).toFloat()
+                    val previewIdx = tocSliderPos.roundToInt().coerceIn(0, displayChapters.lastIndex)
+                    val previewChapter = displayChapters.getOrNull(previewIdx)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp, bottom = navBarBottomDp + 18.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 4.dp),
+                        ) {
+                            Text(
+                                text = previewChapter?.title ?: "",
+                                fontSize = 11.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "第 ${(previewChapter?.index ?: 0) + 1} / ${chapters.size} 章",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MiuixTheme.colorScheme.primary,
+                            )
+                        }
+                        Slider(
+                            value = tocSliderPos.coerceIn(0f, maxSlider),
+                            onValueChange = { v ->
+                                tocSliderPos = v
+                                val target = v.roundToInt().coerceIn(0, displayChapters.lastIndex)
+                                coroutineScope.launch {
+                                    tocListState.scrollToItem(target)
+                                }
+                            },
+                            valueRange = 0f..maxSlider,
+                        )
+                    }
+                } else {
+                    Spacer(modifier = Modifier.height(navBarBottomDp + 18.dp))
+                }
+            }
+        }
+
+        // Reader Live Switch-Source OverlayBottomSheet
+        fun startSwitchSourceSearch() {
+            val enabledSources = allBookSources.filter {
+                it.enabled && it.isTextSource && !it.searchUrl.isNullOrBlank()
+            }
+            if (enabledSources.isEmpty()) {
+                switchSourceHint = "尚未导入或启用书源，请先在「发现 -> 书源管理」导入书源"
+                return
+            }
+            switchSourceJob?.cancel()
+            switchSourceCandidates = emptyList()
+            switchSourceSearching = true
+            switchSourceHint = "正在检索 ${enabledSources.size} 个书源中《${book.name}》的可用来源…"
+            val targetKey = BookFilenameParser.normalizedTitleKey(book.name)
+            switchSourceJob = coroutineScope.launch {
+                val acc = LinkedHashMap<String, OnlineSearchBook>()
+                var hitCount = 0
+                BookSourceEngine.searchAllSources(
+                    sources = enabledSources,
+                    keyword = book.name,
+                    onBatchResult = { list ->
+                        var added = false
+                        val latestSourceName = list.firstOrNull()?.sourceName.orEmpty()
+                        for (item in list) {
+                            val itemKey = BookFilenameParser.normalizedTitleKey(item.name)
+                            val titleMatched = targetKey.isBlank() ||
+                                itemKey == targetKey ||
+                                itemKey.contains(targetKey) ||
+                                targetKey.contains(itemKey)
+                            if (!titleMatched) continue
+                            val dedupeKey = "${item.sourceUrl}|${item.bookUrl}"
+                            if (dedupeKey !in acc) {
+                                acc[dedupeKey] = item
+                                added = true
+                            }
+                        }
+                        if (added) {
+                            hitCount = acc.size
+                            switchSourceCandidates = acc.values.sortedWith(
+                                compareByDescending<OnlineSearchBook> {
+                                    it.sourceUrl == book.originSourceUrl
+                                }.thenByDescending {
+                                    BookFilenameParser.normalizedTitleKey(it.name) == targetKey
+                                }.thenByDescending {
+                                    it.lastChapter.isNotBlank()
+                                },
+                            )
+                            val srcSuffix = if (latestSourceName.isNotBlank()) "（$latestSourceName）" else ""
+                            switchSourceHint = "正在全网检索书源… 已找到 $hitCount 个可用来源$srcSuffix"
+                        }
+                    },
+                )
+                switchSourceSearching = false
+                switchSourceHint = if (acc.isEmpty()) {
+                    "暂未搜索到其他可用书源，可尝试在「发现」页导入更多书源"
+                } else {
+                    "检索完成：共找到 ${acc.size} 个可用书源，点击即可无缝换源并自动定位当前章节"
+                }
+            }
+        }
+
+        LaunchedEffect(showSwitchSourceSheet) {
+            if (showSwitchSourceSheet && switchSourceCandidates.isEmpty() && !switchSourceSearching) {
+                startSwitchSourceSearch()
+            }
+        }
+
+        OverlayBottomSheet(
+            show = showSwitchSourceSheet,
+            title = "换源 · ${book.name}",
+            insideMargin = DpSize(16.dp, 0.dp),
+            defaultWindowInsetsPadding = false,
+            onDismissRequest = { showSwitchSourceSheet = false },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(if (isLandscape16x9) 0.78f else 0.68f),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                ) {
+                    Text(
+                        text = switchSourceHint ?: "点击下方书源即可切换并对齐到当前阅读章节",
+                        fontSize = 12.sp,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MiuixTheme.colorScheme.surfaceContainer)
+                            .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                startSwitchSourceSearch()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = if (switchSourceSearching) "检索中…" else "重新搜索",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.primary,
+                        )
+                    }
+                }
+
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    contentPadding = PaddingValues(bottom = navBarBottomDp + 28.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                ) {
+                    items(switchSourceCandidates, key = { "${it.sourceUrl}|${it.bookUrl}" }) { candidate ->
+                        val isActiveSource = candidate.sourceUrl == book.originSourceUrl
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .hyperOsPressScale(pressedScale = 0.98f, hapticOnTap = true) {
+                                    onSwitchOnlineSource(candidate)
+                                    showSwitchSourceSheet = false
+                                    showHud = false
+                                },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        Text(
+                                            text = candidate.sourceName.ifBlank { candidate.sourceUrl },
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isActiveSource) {
+                                                MiuixTheme.colorScheme.primary
+                                            } else {
+                                                MiuixTheme.colorScheme.onSurface
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                        if (isActiveSource) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.14f))
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                                            ) {
+                                                Text(
+                                                    text = "当前源",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MiuixTheme.colorScheme.primary,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    Text(
+                                        text = buildString {
+                                            if (candidate.author.isNotBlank()) append("${candidate.author} · ")
+                                            append(candidate.lastChapter.ifBlank { candidate.name })
+                                        },
+                                        fontSize = 12.sp,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = if (isActiveSource) "使用中" else "切换",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                            }
+                        }
                     }
                 }
             }

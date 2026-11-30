@@ -106,10 +106,18 @@ class HtmlElement(
             }
         }
 
+        private val VOID_SERIALIZE_TAGS = setOf(
+            "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+        )
+
         private fun serialize(el: HtmlElement, sb: StringBuilder) {
             sb.append('<').append(el.tag)
             for ((k, v) in el.attrs) {
                 sb.append(' ').append(k).append("=\"").append(v).append('"')
+            }
+            if (el.tag in VOID_SERIALIZE_TAGS && el.children.isEmpty()) {
+                sb.append("/>")
+                return
             }
             sb.append('>')
             for (c in el.children) {
