@@ -94,9 +94,13 @@ object AnalyzeRule {
             return out
         }
 
-        // Handle leading `-` (reverse order, very common in Legado `chapterList`!)
+        // Handle leading `-` (reverse order) and `+` (explicit forward order) from Legado rules
         val reverse = rule.startsWith("-")
-        val cleanRule = if (reverse) rule.substring(1).trim() else rule
+        val cleanRule = when {
+            reverse -> rule.substring(1).trim()
+            rule.startsWith("+") -> rule.substring(1).trim()
+            else -> rule
+        }
 
         val elements: List<RuleContent> = when {
             cleanRule.startsWith("@json:", ignoreCase = true) ||

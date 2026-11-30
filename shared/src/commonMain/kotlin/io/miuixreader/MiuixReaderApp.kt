@@ -794,20 +794,21 @@ fun MiuixReaderApp() {
             }
         }
 
-        // Lightweight surrounding-chapter prewarm for top 2 online shelf books (skips if already cached on disk!)
+        // Polite surrounding-chapter prewarm for the #1 most recent online shelf book (avoids IP rate limits!)
         if (bookSources.isNotEmpty()) {
-            val onlineCandidates = books
+            val onlineCandidate = books
                 .filter { it.isOnlineBook }
                 .sortedByDescending { if (it.isPinned) Long.MAX_VALUE else it.durChapterTime }
-                .take(2)
-            for (candidate in onlineCandidates) {
-                if (presentedBookId != null) break
+                .firstOrNull()
+            if (onlineCandidate != null && presentedBookId == null) {
                 val src = BookSourceEngine.findMatchingSource(
                     bookSources,
-                    candidate.originSourceUrl,
-                    candidate.originSourceName,
-                ) ?: continue
-                runCatching { BookSourceEngine.preloadSurroundingOnlineChapters(src, candidate) }
+                    onlineCandidate.originSourceUrl,
+                    onlineCandidate.originSourceName,
+                )
+                if (src != null) {
+                    runCatching { BookSourceEngine.preloadSurroundingOnlineChapters(src, onlineCandidate) }
+                }
             }
         }
     }

@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -140,8 +141,8 @@ object BookSourceEngine {
     }
 
     /**
-     * Lightweight background preloader for online shelf books: warms TOC + surrounding chapters
-     * (current, +1, +2, -1) on disk ONLY if missing so opening an online book is near-instant.
+     * Polite background preloader for the most recent online shelf book: warms TOC + current & next
+     * chapter on disk with 350ms spacing so shared Wi-Fi IPs never trigger site rate limits!
      */
     suspend fun preloadSurroundingOnlineChapters(
         source: LegadoBookSource,
@@ -164,13 +165,14 @@ object BookSourceEngine {
             fallbackIndex = book.durChapterIndex,
             targetTitle = book.durChapterTitle,
         )
-        val indices = listOf(targetIdx, targetIdx + 1, targetIdx + 2, targetIdx - 1)
+        val indices = listOf(targetIdx, targetIdx + 1)
             .filter { it in toc.indices }
             .distinct()
 
         for (idx in indices) {
             if (loadCachedChapterText(cacheKey, idx) != null) continue
             runCatching { fetchChapterContent(source, toc[idx], cacheKey) }
+            delay(350L)
         }
     }
 
@@ -364,11 +366,20 @@ object BookSourceEngine {
             }
         }
 
-        val allChapters = mutableListOf<OnlineChapter>()
-        val seenUrls = HashSet<String>()
+        val rawListRule = tocRule.chapterList?.trim().orEmpty()
+        val reverseList = rawListRule.startsWith("-")
+        val cleanListRule = when {
+            reverseList -> rawListRule.substring(1).trim()
+            rawListRule.startsWith("+") -> rawListRule.substring(1).trim()
+            else -> rawListRule
+        }
+
+        val rawChapters = mutableListOf<Pair<String, String>>()
+        val visitedPages = HashSet<String>()
         var pageCount = 0
 
-        while (currentTocUrl.isNotBlank() && pageCount < 12) {
+        while (currentTocUrl.isNotBlank() && pageCount < 80) {
+            if (!visitedPages.add(currentTocUrl)) break
             pageCount++
             val resp = if (pageCount == 1 && preFetchedBody != null) {
                 preFetchedBody
@@ -378,41 +389,51 @@ object BookSourceEngine {
                 fetch(req, timeoutSec = 14.0)
             }
             if (resp.statusCode !in 200..299 || resp.bodyText.isBlank()) {
-                if (allChapters.isEmpty()) {
+                if (rawChapters.isEmpty()) {
                     return@withContext Result.failure(IllegalStateException(resp.errorMessage ?: "拉取目录失败 (HTTP ${resp.statusCode})"))
                 }
                 break
             }
             val base = resp.finalUrl.ifBlank { currentTocUrl }
             val root = AnalyzeRule.parseRoot(resp.bodyText)
-            val elements = AnalyzeRule.getElements(root, tocRule.chapterList, base, source.bookSourceUrl)
+            val elements = AnalyzeRule.getElements(root, cleanListRule, base, source.bookSourceUrl)
 
             for (el in elements) {
                 val chTitle = AnalyzeRule.getString(el, tocRule.chapterName, base, sourceUrl = source.bookSourceUrl)
                 val chUrl = AnalyzeRule.getString(el, tocRule.chapterUrl, base, isUrl = true, sourceUrl = source.bookSourceUrl)
                 if (chTitle.isBlank() || chUrl.isBlank()) continue
-                if (seenUrls.add("$chTitle|$chUrl")) {
-                    allChapters.add(
-                        OnlineChapter(
-                            index = allChapters.size,
-                            title = chTitle,
-                            url = chUrl,
-                        ),
-                    )
-                }
+                rawChapters.add(chTitle to chUrl)
             }
 
             val nextUrl = tocRule.nextTocUrl?.takeIf { it.isNotBlank() }?.let { nextRule ->
                 AnalyzeRule.getString(root, nextRule, base, isUrl = true, sourceUrl = source.bookSourceUrl)
             }.orEmpty()
-            if (nextUrl.isBlank() || nextUrl == currentTocUrl || nextUrl == base) {
+            if (nextUrl.isBlank() || nextUrl == currentTocUrl || nextUrl == base || nextUrl in visitedPages) {
                 break
             }
             currentTocUrl = nextUrl
         }
 
-        if (allChapters.isEmpty()) {
+        if (rawChapters.isEmpty()) {
             return@withContext Result.failure(IllegalStateException("未能从该书源解析到目录章节，可检查书源有效性或换源重试"))
+        }
+
+        // Exact Android Legado `BookChapterList.kt` dedupe & ordering:
+        // Reverse -> dedupe by chapter URL (keeps LAST occurrence, automatically stripping top "最新12章" duplicates!) -> Reverse back!
+        val orderedPairs = if (!reverseList) rawChapters.asReversed() else rawChapters
+        val dedupedByUrl = LinkedHashMap<String, Pair<String, String>>(orderedPairs.size)
+        for (pair in orderedPairs) {
+            if (pair.second !in dedupedByUrl) {
+                dedupedByUrl[pair.second] = pair
+            }
+        }
+        val finalPairs = dedupedByUrl.values.toList().asReversed()
+        val allChapters = finalPairs.mapIndexed { index, (title, url) ->
+            OnlineChapter(
+                index = index,
+                title = title,
+                url = url,
+            )
         }
 
         if (cacheKey != null) {
@@ -434,6 +455,14 @@ object BookSourceEngine {
             ?.takeIf { it.isNotBlank() }
             ?.let { cleanChapterHtmlToText(it) }
             ?.takeIf { it.isNotBlank() }
+
+    fun deleteCachedChapterText(cacheKey: String, chapterIndex: Int) {
+        PlatformBridge.deleteAppDataFile("cache/$cacheKey/ch_$chapterIndex.txt")
+    }
+
+    fun deleteCachedToc(cacheKey: String) {
+        PlatformBridge.deleteAppDataFile("cache/$cacheKey/toc.json")
+    }
 
     /**
      * Sanitizes raw chapter output from `@html`, `@textNodes`, or JS sources (aligned with Legado's

@@ -167,11 +167,15 @@ fun TxtReaderScreen(
     var selectedRuleId by remember(book.id) { mutableStateOf(book.tocRuleId) }
     val isOnlineMode = book.isOnlineBook
 
-    // Online book state (TOC + disk-backed chapter text cache + next-3-chapter preloader)
+    // Online book state (TOC + disk-backed chapter text cache + auto-heal error tracking)
     var onlineChapters by remember(book.id) { mutableStateOf<List<OnlineChapter>>(emptyList()) }
     var onlineError by remember(book.id) { mutableStateOf<String?>(null) }
     val onlineChapterTexts = remember(book.id) { mutableStateMapOf<Int, String>() }
+    val onlineChapterErrors = remember(book.id) { mutableStateMapOf<Int, String>() }
     var onlineContentVersion by remember(book.id) { mutableIntStateOf(0) }
+    var tocRefreshNonce by remember(book.id) { mutableIntStateOf(0) }
+    var chapterRetryNonce by remember(book.id) { mutableIntStateOf(0) }
+    var autoRefreshedTocForKey by remember(book.id) { mutableStateOf("") }
     val onlineCacheKey = remember(book.id, book.originSourceUrl, book.onlineBookUrl) {
         if (isOnlineMode) {
             BookSourceEngine.cacheKeyFor(book.originSourceUrl.orEmpty(), book.onlineBookUrl.orEmpty())
@@ -234,6 +238,7 @@ fun TxtReaderScreen(
         onlineBookSource?.bookSourceUrl,
         book.onlineBookUrl,
         book.onlineTocUrl,
+        tocRefreshNonce,
     ) {
         if (isOnlineMode) {
             if (deferLoading) return@LaunchedEffect
@@ -243,10 +248,16 @@ fun TxtReaderScreen(
             isLoadingBook = true
             onlineError = null
             onlineChapterTexts.clear()
+            onlineChapterErrors.clear()
             onlineContentVersion++
-            // 1. Try instant local TOC cache first
-            val cachedToc = withContext(Dispatchers.Default) {
-                BookSourceEngine.loadCachedToc(onlineCacheKey)
+            // 1. Use local TOC cache unless user/auto-heal requested a live refresh (`tocRefreshNonce > 0`)
+            val forceFreshToc = tocRefreshNonce > 0
+            val cachedToc = if (forceFreshToc) {
+                null
+            } else {
+                withContext(Dispatchers.Default) {
+                    BookSourceEngine.loadCachedToc(onlineCacheKey)
+                }
             }
             val resolvedToc: List<OnlineChapter> = if (!cachedToc.isNullOrEmpty()) {
                 cachedToc
@@ -254,7 +265,7 @@ fun TxtReaderScreen(
                 BookSourceEngine.fetchToc(
                     source = onlineBookSource,
                     bookUrl = book.onlineBookUrl,
-                    knownTocUrl = book.onlineTocUrl,
+                    knownTocUrl = if (forceFreshToc) null else book.onlineTocUrl,
                     cacheKey = onlineCacheKey,
                 ).fold(
                     onSuccess = { it },
@@ -264,7 +275,7 @@ fun TxtReaderScreen(
                     },
                 )
             } else {
-                onlineError = "未找到对应的书源配置（请在「发现 -> 书源管理」导入对应书源）"
+                onlineError = "未找到对应的书源配置（请在「设置 -> 书源管理」导入对应书源或点击右上角换源）"
                 emptyList()
             }
 
@@ -289,6 +300,7 @@ fun TxtReaderScreen(
                 )
                 currentPageInChapter = 0
             } else {
+                onlineChapters = emptyList()
                 val errBody = onlineError ?: "未能拉取在线目录"
                 fullText = errBody
                 parseResult = LegadoTxtTocEngine.splitChapters(errBody)
@@ -333,42 +345,59 @@ fun TxtReaderScreen(
         isLoadingBook = false
     }
 
-    // Online chapter fetcher: prioritizes current chapter first (0ms disk hit if prewarmed),
-    // then preloads surrounding chapters (-2, -1, +1, +2, +3) concurrently in background!
-    LaunchedEffect(isOnlineMode, currentChapterIdx, onlineChapters.size, onlineBookSource?.bookSourceUrl, onlineCacheKey) {
+    // Polite online chapter fetcher:
+    // 1. Loads current chapter first; on failure, auto-refreshes stale TOC once before surfacing error UI (never poisons cache!).
+    // 2. Sequentially preloads (+1, +2, -1) with 350ms spacing so shared Wi-Fi IPs never trigger site anti-crawl rate limits!
+    LaunchedEffect(
+        isOnlineMode,
+        currentChapterIdx,
+        onlineChapters.size,
+        onlineBookSource?.bookSourceUrl,
+        onlineCacheKey,
+        chapterRetryNonce,
+    ) {
         if (!isOnlineMode || onlineChapters.isEmpty()) return@LaunchedEffect
         val src = onlineBookSource ?: return@LaunchedEffect
 
-        // 1. Load current chapter with highest priority so正文 renders immediately
         val curIdx = currentChapterIdx
         if (curIdx in onlineChapters.indices && onlineChapterTexts[curIdx] == null) {
+            onlineChapterErrors.remove(curIdx)
             val curCh = onlineChapters[curIdx]
             val res = BookSourceEngine.fetchChapterContent(src, curCh, onlineCacheKey)
-            val body = res.fold(
-                onSuccess = { it },
-                onFailure = { err -> "本章加载失败：${err.message ?: "请检查网络或切换书源"}" },
+            res.fold(
+                onSuccess = { body ->
+                    onlineChapterErrors.remove(curIdx)
+                    onlineChapterTexts[curIdx] = body
+                    onlineContentVersion++
+                },
+                onFailure = { err ->
+                    // Auto-heal once: stale cached TOC URLs often 404 or fail after site changes / Android advances!
+                    val healKey = "$onlineCacheKey|$curIdx"
+                    if (autoRefreshedTocForKey != healKey) {
+                        autoRefreshedTocForKey = healKey
+                        BookSourceEngine.deleteCachedToc(onlineCacheKey)
+                        tocRefreshNonce++
+                    } else {
+                        onlineChapterErrors[curIdx] = err.message ?: "本章正文获取失败，请重试或换源"
+                        onlineContentVersion++
+                    }
+                },
             )
-            onlineChapterTexts[curIdx] = body
-            onlineContentVersion++
         }
 
-        // 2. Preload surrounding chapters (+1, +2, +3, -1, -2) concurrently in small waves
-        val surroundIndices = listOf(curIdx + 1, curIdx - 1, curIdx + 2, curIdx + 3, curIdx - 2)
+        // Only preload neighbors if the current chapter succeeded (don't hammer a failing/blocked source!)
+        if (curIdx in onlineChapterErrors) return@LaunchedEffect
+
+        val surroundIndices = listOf(curIdx + 1, curIdx + 2, curIdx - 1)
             .filter { it in onlineChapters.indices && onlineChapterTexts[it] == null }
-        if (surroundIndices.isNotEmpty()) {
-            coroutineScope {
-                surroundIndices.chunked(2).forEach { batch ->
-                    batch.map { idx ->
-                        async {
-                            val ch = onlineChapters.getOrNull(idx) ?: return@async
-                            val body = BookSourceEngine.fetchChapterContent(src, ch, onlineCacheKey).getOrNull()
-                            if (body != null) {
-                                onlineChapterTexts[idx] = body
-                                onlineContentVersion++
-                            }
-                        }
-                    }.forEach { it.await() }
-                }
+        for (idx in surroundIndices) {
+            delay(350L)
+            val ch = onlineChapters.getOrNull(idx) ?: continue
+            val body = BookSourceEngine.fetchChapterContent(src, ch, onlineCacheKey).getOrNull()
+            if (body != null) {
+                onlineChapterErrors.remove(idx)
+                onlineChapterTexts[idx] = body
+                onlineContentVersion++
             }
         }
     }
@@ -376,10 +405,16 @@ fun TxtReaderScreen(
     val chapters = parseResult?.chapters.orEmpty()
 
     // Live-sync observer: if WebDAV auto-sync pulls newer Android progress AFTER opening,
-    // immediately resolve the exact chapter by title (e.g. 第495章) and jump!
+    // refresh stale online TOC if needed, resolve exact chapter by title, and jump seamlessly!
     LaunchedEffect(book.syncedFromWebDav, book.durChapterTime, book.durChapterIndex, book.durChapterTitle, chapters.size) {
         if (!isLoadingBook && chapters.isNotEmpty() && book.syncedFromWebDav && book.durChapterTime > lastAppliedRemoteSyncTime) {
             lastAppliedRemoteSyncTime = book.durChapterTime
+            // If Android advanced beyond our cached online TOC, force a fresh live TOC pull first!
+            if (isOnlineMode && book.durChapterIndex >= chapters.size && tocRefreshNonce == 0) {
+                BookSourceEngine.deleteCachedToc(onlineCacheKey)
+                tocRefreshNonce++
+                return@LaunchedEffect
+            }
             val syncedIdx = ChapterTitleMatcher.resolveChapterIndex(
                 chapters = chapters,
                 fallbackIndex = book.durChapterIndex,
@@ -583,8 +618,15 @@ fun TxtReaderScreen(
                 nextChapterFirstPage
             }
 
-            LaunchedEffect(isLoadingBook, currentChapterIdx, safePageIdx, currentPage?.startCharOffset, chapters.size) {
-                if (!isLoadingBook && chapters.isNotEmpty() && currentPage != null) {
+            val currentOnlineFailure = if (isOnlineMode) {
+                onlineError ?: onlineChapterErrors[currentChapterIdx]
+            } else {
+                null
+            }
+
+            LaunchedEffect(isLoadingBook, currentChapterIdx, safePageIdx, currentPage?.startCharOffset, chapters.size, currentOnlineFailure) {
+                // Never emit/sync progress while chapter failed to load so Android never receives corrupted progress!
+                if (!isLoadingBook && currentOnlineFailure == null && chapters.isNotEmpty() && currentPage != null) {
                     val chTitle = chapters.getOrNull(currentChapterIdx)?.title ?: ""
                     val posSig = currentChapterIdx to currentPage.startCharOffset
                     val userMoved = initialEmittedPos != null && initialEmittedPos != posSig
@@ -738,14 +780,119 @@ fun TxtReaderScreen(
                         color = palette.secondaryText.copy(alpha = pulseAlpha),
                     )
                 }
+            } else if (currentOnlineFailure != null) {
+                // Interactive Online Chapter Error Recovery Panel (Retry / Refresh TOC / Switch Source)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .pointerInput(Unit) {
+                            detectTapGestures { showHud = !showHud }
+                        }
+                        .padding(horizontal = 28.dp),
+                ) {
+                    Text(
+                        text = chapters.getOrNull(currentChapterIdx)?.title ?: book.name,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = palette.textColor,
+                        textAlign = TextAlign.Center,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = currentOnlineFailure,
+                        fontSize = 13.sp,
+                        color = palette.secondaryText,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(modifier = Modifier.height(18.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MiuixTheme.colorScheme.primary)
+                                .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                    onlineChapterErrors.remove(currentChapterIdx)
+                                    onlineChapterTexts.remove(currentChapterIdx)
+                                    BookSourceEngine.deleteCachedChapterText(onlineCacheKey, currentChapterIdx)
+                                    chapterRetryNonce++
+                                }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = "重新加载",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onPrimary,
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.textColor.copy(alpha = 0.10f))
+                                .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                    onlineError = null
+                                    onlineChapterErrors.clear()
+                                    BookSourceEngine.deleteCachedToc(onlineCacheKey)
+                                    tocRefreshNonce++
+                                }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = "刷新目录",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = palette.textColor,
+                            )
+                        }
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MiuixTheme.colorScheme.primary.copy(alpha = 0.16f))
+                                .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                    showSwitchSourceSheet = true
+                                }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                        ) {
+                            Text(
+                                text = "换源",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = "提示：若安卓端已换源，点「换源」切至同一正常书源即可无缝续读",
+                        fontSize = 11.sp,
+                        color = palette.secondaryText.copy(alpha = 0.78f),
+                        textAlign = TextAlign.Center,
+                    )
+                }
             } else if (settings.transitionMode == ReaderTransitionMode.SCROLL) {
                 val scrollState = rememberScrollState()
                 LaunchedEffect(currentChapterIdx) { scrollState.scrollTo(0) }
                 val ch = chapters.getOrNull(currentChapterIdx)
-                val chapterParagraphs = remember(fullText, ch, indentSpaces) {
+                val chapterParagraphs = remember(fullText, ch, indentSpaces, onlineContentVersion) {
                     if (ch != null) {
+                        val rawChText = if (isOnlineMode) {
+                            onlineChapterTexts[ch.index] ?: "正在加载章节内容…"
+                        } else {
+                            LegadoTxtTocEngine.sliceChapterText(fullText, ch)
+                        }
                         TextPaginator.formatChapterParagraphs(
-                            rawChapterText = LegadoTxtTocEngine.sliceChapterText(fullText, ch),
+                            rawChapterText = rawChText,
                             chapterTitle = ch.title,
                             firstLineIndentSpaces = indentSpaces,
                         )

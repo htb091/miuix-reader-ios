@@ -844,7 +844,7 @@ fun SettingsScreen(
                         )
                         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                             Text(
-                                text = "Miuix Reader · iOS 16 (v1.5.0)",
+                                text = "Miuix Reader · iOS 16 (v1.5.1)",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MiuixTheme.colorScheme.onSurface,
