@@ -107,6 +107,9 @@ data class ReaderSettings(
     val webDavAccount: String = "",
     val webDavPassword: String = "",
     val webDavAutoSyncProgress: Boolean = false,
+    val autoSyncOnBookExit: Boolean = true,
+    val autoSyncOnAppBackground: Boolean = true,
+    val autoSyncDirtyOnly: Boolean = true,
 )
 
 @Composable

@@ -1,6 +1,9 @@
 package io.miuixreader.engine.source
 
+import io.miuixreader.engine.sync.ChapterTitleMatcher
+import io.miuixreader.model.BookChapter
 import io.miuixreader.model.LegadoBookSource
+import io.miuixreader.model.LocalBook
 import io.miuixreader.model.OnlineChapter
 import io.miuixreader.model.OnlineSearchBook
 import io.miuixreader.platform.HttpTextResponse
@@ -85,6 +88,92 @@ object BookSourceEngine {
         return map.values.toList()
     }
 
+    private fun normalizeSourceUrlKey(url: String?): String {
+        val trimmed = url?.trim().orEmpty()
+        if (trimmed.isEmpty()) return ""
+        return trimmed
+            .substringBefore('#')
+            .removePrefix("https://")
+            .removePrefix("http://")
+            .trimEnd('/')
+            .lowercase()
+    }
+
+    private fun extractRootHost(url: String?): String {
+        val norm = normalizeSourceUrlKey(url)
+        if (norm.isEmpty()) return ""
+        val host = norm.substringBefore('/').substringBefore(':')
+        return host.removePrefix("www.").removePrefix("m.")
+    }
+
+    /**
+     * Resolves an Android backup book's original `origin` / `originName` to the exact imported
+     * `LegadoBookSource` (tolerant of http/https, trailing slash, fragment tags, or www/m subdomain).
+     */
+    fun findMatchingSource(
+        sources: List<LegadoBookSource>,
+        originUrl: String?,
+        originName: String? = null,
+    ): LegadoBookSource? {
+        if (sources.isEmpty()) return null
+        val rawUrl = originUrl?.trim().orEmpty()
+        if (rawUrl.isNotEmpty()) {
+            // 1. Exact URL match
+            sources.firstOrNull { it.bookSourceUrl == rawUrl }?.let { return it }
+            // 2. Normalized scheme/slash-insensitive URL match
+            val targetNorm = normalizeSourceUrlKey(rawUrl)
+            if (targetNorm.isNotEmpty()) {
+                sources.firstOrNull { normalizeSourceUrlKey(it.bookSourceUrl) == targetNorm }?.let { return it }
+            }
+            // 3. Root host match
+            val targetHost = extractRootHost(rawUrl)
+            if (targetHost.isNotEmpty()) {
+                sources.firstOrNull { extractRootHost(it.bookSourceUrl) == targetHost }?.let { return it }
+            }
+        }
+        // 4. Exact originName match fallback
+        val cleanName = originName?.trim().orEmpty()
+        if (cleanName.isNotEmpty()) {
+            sources.firstOrNull { it.bookSourceName.equals(cleanName, ignoreCase = true) }?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Lightweight background preloader for online shelf books: warms TOC + surrounding chapters
+     * (current, +1, +2, -1) on disk ONLY if missing so opening an online book is near-instant.
+     */
+    suspend fun preloadSurroundingOnlineChapters(
+        source: LegadoBookSource,
+        book: LocalBook,
+    ) {
+        val bookUrl = book.onlineBookUrl?.takeIf { it.isNotBlank() } ?: return
+        val cacheKey = cacheKeyFor(book.originSourceUrl ?: source.bookSourceUrl, bookUrl)
+        val toc = loadCachedToc(cacheKey)?.takeIf { it.isNotEmpty() }
+            ?: fetchToc(
+                source = source,
+                bookUrl = bookUrl,
+                knownTocUrl = book.onlineTocUrl,
+                cacheKey = cacheKey,
+            ).getOrNull().orEmpty()
+        if (toc.isEmpty()) return
+
+        val mapped = toc.map { BookChapter(it.index, it.title, 0, 0) }
+        val targetIdx = ChapterTitleMatcher.resolveChapterIndex(
+            chapters = mapped,
+            fallbackIndex = book.durChapterIndex,
+            targetTitle = book.durChapterTitle,
+        )
+        val indices = listOf(targetIdx, targetIdx + 1, targetIdx + 2, targetIdx - 1)
+            .filter { it in toc.indices }
+            .distinct()
+
+        for (idx in indices) {
+            if (loadCachedChapterText(cacheKey, idx) != null) continue
+            runCatching { fetchChapterContent(source, toc[idx], cacheKey) }
+        }
+    }
+
     suspend fun importFromUrl(url: String): Result<List<LegadoBookSource>> {
         val cleanUrl = url.trim()
         if (!cleanUrl.startsWith("http://", ignoreCase = true) && !cleanUrl.startsWith("https://", ignoreCase = true)) {
@@ -106,28 +195,33 @@ object BookSourceEngine {
     }
 
     /**
-     * Searches enabled text sources concurrently (bounded to 6 simultaneous connections for SE 3 battery/network hygiene).
+     * Searches enabled text sources concurrently (ordered by Legado `customOrder`, bounded to 6 simultaneous connections).
      */
     suspend fun searchAllSources(
         sources: List<LegadoBookSource>,
         keyword: String,
         onBatchResult: (List<OnlineSearchBook>) -> Unit,
+        onProgress: (completed: Int, total: Int) -> Unit = { _, _ -> },
     ): List<OnlineSearchBook> = coroutineScope {
         val query = keyword.trim()
         if (query.isEmpty()) return@coroutineScope emptyList()
 
-        // S2: Both pure-rule AND JavaScriptCore JS book sources are now searchable!
+        // Follow Android Legado order: enabled text sources sorted by customOrder ascending
         val searchable = sources.filter {
             it.enabled && it.isTextSource && !it.searchUrl.isNullOrBlank()
-        }.take(45)
+        }.sortedBy { it.customOrder }.take(55)
+        val total = searchable.size
+        var completedCount = 0
 
         val semaphore = Semaphore(6)
         val jobs = searchable.map { source ->
             async(Dispatchers.Default) {
                 semaphore.withPermit {
                     val found = searchSingleSource(source, query)
-                    if (found.isNotEmpty()) {
-                        withContext(Dispatchers.Main) {
+                    withContext(Dispatchers.Main) {
+                        completedCount++
+                        onProgress(completedCount, total)
+                        if (found.isNotEmpty()) {
                             onBatchResult(found)
                         }
                     }

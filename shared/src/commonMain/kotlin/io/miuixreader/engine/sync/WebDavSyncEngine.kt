@@ -64,6 +64,7 @@ data class BatchSyncResult(
     val pushedCount: Int,
     val upToDateCount: Int,
     val failedCount: Int,
+    val syncedIds: Set<String> = emptySet(),
     val errorMessage: String? = null,
 )
 
@@ -319,31 +320,56 @@ object WebDavSyncEngine {
         }
     }
 
-    suspend fun syncAllBooks(config: WebDavConfig, books: List<LocalBook>): BatchSyncResult {
+    suspend fun syncAllBooks(config: WebDavConfig, books: List<LocalBook>): BatchSyncResult =
+        syncSelectedBooks(config = config, books = books, selectedIds = null)
+
+    /**
+     * Syncs only bookshelf books (skipping built-in sample books); if `selectedIds` is non-null,
+     * syncs strictly that user-selected or dirty subset.
+     */
+    suspend fun syncSelectedBooks(
+        config: WebDavConfig,
+        books: List<LocalBook>,
+        selectedIds: Set<String>? = null,
+    ): BatchSyncResult {
         if (!config.isConfigured) {
-            return BatchSyncResult(emptyMap(), 0, 0, 0, "尚未配置 WebDAV")
+            return BatchSyncResult(emptyMap(), 0, 0, 0, emptySet(), "尚未配置 WebDAV")
+        }
+        val targets = books.filter { book ->
+            book.sampleContent == null && (selectedIds == null || book.id in selectedIds)
+        }
+        if (targets.isEmpty()) {
+            return BatchSyncResult(emptyMap(), 0, 0, 0, emptySet(), null)
         }
         val prep = testAndPrepare(config)
         if (prep.isFailure) {
-            return BatchSyncResult(emptyMap(), 0, 0, books.size, prep.exceptionOrNull()?.message)
+            return BatchSyncResult(emptyMap(), 0, 0, targets.size, emptySet(), prep.exceptionOrNull()?.message)
         }
 
         // Single PROPFIND for all cloud progress files so matching is fast & fuzzy-capable!
         val remoteFiles = listProgressFileNames(config.bookProgressDirUrl(), config)
 
         val pulled = mutableMapOf<String, SingleSyncResult.Pulled>()
+        val syncedIds = mutableSetOf<String>()
         var pushed = 0
         var upToDate = 0
         var failed = 0
         var firstError: String? = null
 
-        for (book in books) {
-            // Skip built-in sample guide books during batch sync so we don't pollute Android WebDAV!
-            if (book.sampleContent != null) continue
+        for (book in targets) {
             when (val res = syncBookProgress(config, book, cachedRemoteFiles = remoteFiles)) {
-                is SingleSyncResult.Pulled -> pulled[book.id] = res
-                is SingleSyncResult.Pushed -> pushed++
-                SingleSyncResult.UpToDate -> upToDate++
+                is SingleSyncResult.Pulled -> {
+                    pulled[book.id] = res
+                    syncedIds.add(book.id)
+                }
+                is SingleSyncResult.Pushed -> {
+                    pushed++
+                    syncedIds.add(book.id)
+                }
+                SingleSyncResult.UpToDate -> {
+                    upToDate++
+                    syncedIds.add(book.id)
+                }
                 is SingleSyncResult.Error -> {
                     failed++
                     if (firstError == null) firstError = res.message
@@ -355,6 +381,7 @@ object WebDavSyncEngine {
             pushedCount = pushed,
             upToDateCount = upToDate,
             failedCount = failed,
+            syncedIds = syncedIds,
             errorMessage = firstError,
         )
     }

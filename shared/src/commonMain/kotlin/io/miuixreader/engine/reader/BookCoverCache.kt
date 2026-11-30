@@ -1,25 +1,170 @@
 package io.miuixreader.engine.reader
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import io.miuixreader.engine.epub.EpubParser
 import io.miuixreader.model.BookFormat
 import io.miuixreader.model.LocalBook
 import io.miuixreader.platform.PlatformBridge
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 
 /**
- * Lightweight in-memory cover bitmap cache for EPUB embedded covers and PDF Page-1 thumbnails.
- * Caches null misses too so coverless books never re-scan disk on recomposition.
+ * Unified cover bitmap cache supporting:
+ * 1. User-customized book covers (from Photos or chosen book source cover) persisted on disk.
+ * 2. Online book source cover images (downloaded & disk/memory cached for Search, Detail & Bookshelf).
+ * 3. Embedded EPUB covers & PDF Page-1 thumbnails.
  */
 object BookCoverCache {
     private val cache = LinkedHashMap<String, ImageBitmap?>()
+    private val remoteCache = LinkedHashMap<String, ImageBitmap?>()
+    private const val MAX_REMOTE_MEM_ENTRIES = 120
+
+    var version by mutableIntStateOf(0)
+        private set
+
+    private fun safeKey(raw: String): String {
+        var h = 2166136261u
+        for (b in raw.encodeToByteArray()) {
+            h = (h xor b.toUByte().toUInt()) * 16777619u
+        }
+        return h.toString(16)
+    }
+
+    private fun customPath(bookId: String): String = "covers/custom_${safeKey(bookId)}.img"
+    private fun remotePath(url: String): String = "covers/url_${safeKey(url)}.img"
 
     fun getIfChecked(bookId: String): Pair<Boolean, ImageBitmap?> =
         if (bookId in cache) true to cache[bookId] else false to null
 
     fun getBitmap(bookId: String): ImageBitmap? = cache[bookId]
 
+    fun getCachedRemoteBitmap(url: String?): ImageBitmap? {
+        val clean = url?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) } ?: return null
+        return remoteCache[clean]
+    }
+
+    fun hasCustomCover(bookId: String): Boolean =
+        PlatformBridge.readAppDataBytes(customPath(bookId)) != null
+
+    fun setCustomCoverBytes(bookId: String, bytes: ByteArray): ImageBitmap? {
+        val decoded = PlatformBridge.decodeImageBitmap(bytes) ?: return null
+        PlatformBridge.saveAppDataBytes(customPath(bookId), bytes)
+        cache[bookId] = decoded
+        version++
+        return decoded
+    }
+
+    fun clearCustomCover(bookId: String) {
+        PlatformBridge.deleteAppDataFile(customPath(bookId))
+        cache.remove(bookId)
+        version++
+    }
+
+    fun invalidateBook(bookId: String) {
+        cache.remove(bookId)
+        version++
+    }
+
+    /**
+     * Downloads (or reads from disk/memory cache) an online book cover image.
+     */
+    suspend fun loadRemoteCover(url: String?, referer: String? = null): ImageBitmap? {
+        val clean = url?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) } ?: return null
+        if (clean in remoteCache) return remoteCache[clean]
+
+        // 1. Check disk cache first (instant!)
+        val diskDecoded = withContext(Dispatchers.Default) {
+            PlatformBridge.readAppDataBytes(remotePath(clean))?.let { PlatformBridge.decodeImageBitmap(it) }
+        }
+        if (diskDecoded != null) {
+            putRemoteMemory(clean, diskDecoded)
+            return diskDecoded
+        }
+
+        // 2. Fetch over HTTP
+        val headers = if (!referer.isNullOrBlank()) mapOf("Referer" to referer) else emptyMap()
+        val bytes = suspendCancellableCoroutine<ByteArray?> { cont ->
+            PlatformBridge.httpGetBytes(
+                urlString = clean,
+                headers = headers,
+                timeoutSeconds = 10.0,
+                onResult = { data ->
+                    if (cont.isActive) cont.resume(data)
+                },
+            )
+        }
+        val decoded = withContext(Dispatchers.Default) {
+            if (bytes != null && bytes.size in 128..(4 * 1024 * 1024)) {
+                val bmp = PlatformBridge.decodeImageBitmap(bytes)
+                if (bmp != null) {
+                    PlatformBridge.saveAppDataBytes(remotePath(clean), bytes)
+                }
+                bmp
+            } else {
+                null
+            }
+        }
+        putRemoteMemory(clean, decoded)
+        return decoded
+    }
+
+    private fun putRemoteMemory(url: String, bmp: ImageBitmap?) {
+        if (remoteCache.size >= MAX_REMOTE_MEM_ENTRIES && url !in remoteCache) {
+            val oldest = remoteCache.keys.firstOrNull()
+            if (oldest != null) remoteCache.remove(oldest)
+        }
+        remoteCache[url] = bmp
+    }
+
+    /**
+     * Loads the best cover for a shelf book:
+     * Custom Cover -> Online Book Source Cover -> Embedded EPUB / PDF Cover.
+     */
+    suspend fun loadBookCover(book: LocalBook): ImageBitmap? {
+        if (book.id in cache) return cache[book.id]
+
+        // 1. Check user-customized cover first
+        val customDecoded = withContext(Dispatchers.Default) {
+            PlatformBridge.readAppDataBytes(customPath(book.id))?.let { PlatformBridge.decodeImageBitmap(it) }
+        }
+        if (customDecoded != null) {
+            cache[book.id] = customDecoded
+            return customDecoded
+        }
+
+        // 2. Check remote online book cover URL
+        val remoteUrl = book.coverUrl?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
+        if (remoteUrl != null) {
+            val remoteBmp = loadRemoteCover(remoteUrl, referer = book.originSourceUrl)
+            if (remoteBmp != null) {
+                cache[book.id] = remoteBmp
+                return remoteBmp
+            }
+        }
+
+        // 3. Fallback to embedded EPUB / PDF cover
+        val embedded = withContext(Dispatchers.Default) { loadOrGetBlocking(book) }
+        cache[book.id] = embedded
+        return embedded
+    }
+
     fun loadOrGetBlocking(book: LocalBook): ImageBitmap? {
         if (book.id in cache) return cache[book.id]
+
+        val customBytes = PlatformBridge.readAppDataBytes(customPath(book.id))
+        if (customBytes != null) {
+            val decoded = PlatformBridge.decodeImageBitmap(customBytes)
+            if (decoded != null) {
+                cache[book.id] = decoded
+                return decoded
+            }
+        }
+
         val path = book.filePath
         if (path == null || book.format == BookFormat.TXT) {
             cache[book.id] = null

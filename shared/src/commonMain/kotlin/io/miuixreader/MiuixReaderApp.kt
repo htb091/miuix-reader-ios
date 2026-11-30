@@ -58,6 +58,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -131,6 +132,7 @@ private const val PREF_KEY_BOOK_FLAGS = "miuix_reader_book_flags_v1"
 private const val PREF_KEY_DELETED_IDS = "miuix_reader_deleted_ids_v1"
 private const val PREF_KEY_RESTORED_ANDROID_BOOKS = "miuix_reader_restored_android_books_v1"
 private const val PREF_KEY_ONLINE_BOOKS = "miuix_reader_online_books_v1"
+private const val PREF_KEY_DAILY_READ_MINUTES = "miuix_reader_daily_read_minutes_v1"
 
 @Serializable
 private data class PersistedOnlineBook(
@@ -138,10 +140,11 @@ private data class PersistedOnlineBook(
     val name: String,
     val author: String = "",
     val originSourceUrl: String,
+    val originSourceName: String = "",
     val onlineBookUrl: String,
     val onlineTocUrl: String? = null,
     val coverUrl: String? = null,
-    val coverTintHex: Long = 0xFF2F855A,
+    val coverTintHex: Long = 0xFF374E47,
     val durChapterIndex: Int = 0,
     val durChapterPos: Int = 0,
     val durChapterTitle: String = "",
@@ -163,6 +166,7 @@ private data class PersistedOnlineBook(
         durChapterTime = durChapterTime,
         readTimeMillis = readTimeMillis,
         originSourceUrl = originSourceUrl,
+        originSourceName = originSourceName,
         onlineBookUrl = onlineBookUrl,
         onlineTocUrl = onlineTocUrl,
         coverUrl = coverUrl,
@@ -275,6 +279,23 @@ private fun savePersistedOnlineBooks(list: List<PersistedOnlineBook>) {
     runCatching { PlatformBridge.saveString(PREF_KEY_ONLINE_BOOKS, AppJson.encodeToString(list)) }
 }
 
+private fun loadDailyReadMinutes(): Map<Long, Int> {
+    val raw = PlatformBridge.loadString(PREF_KEY_DAILY_READ_MINUTES) ?: return emptyMap()
+    return runCatching { AppJson.decodeFromString<Map<Long, Int>>(raw) }
+        .getOrDefault(emptyMap())
+}
+
+private fun saveDailyReadMinutes(map: Map<Long, Int>) {
+    // Keep only the most recent 60 days so preferences stay compact
+    val trimmed = map.entries.sortedByDescending { it.key }.take(60).associate { it.key to it.value }
+    runCatching { PlatformBridge.saveString(PREF_KEY_DAILY_READ_MINUTES, AppJson.encodeToString(trimmed)) }
+}
+
+private fun currentLocalEpochDay(): Long {
+    // Local Beijing/UTC+8 friendly day bucket (millisecond / 86_400_000)
+    return (PlatformBridge.currentTimeMillis() + 8L * 3_600_000L) / 86_400_000L
+}
+
 @Composable
 fun MiuixReaderApp() {
     var settings by remember { mutableStateOf(loadPersistedSettings()) }
@@ -328,11 +349,34 @@ fun MiuixReaderApp() {
     var discoverAutoSearchToken by remember { mutableIntStateOf(0) }
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    var openSourceManagerToken by remember { mutableIntStateOf(0) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var webDavStatusSummary by remember { mutableStateOf<String?>(null) }
     var isWebDavSyncing by remember { mutableStateOf(false) }
+    var dirtySyncBookIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var dailyReadMinutes by remember { mutableStateOf(loadDailyReadMinutes()) }
 
     val appScope = rememberCoroutineScope()
+
+    // Active reading timer: accumulates real daily reading minutes + per-book readTimeMillis for visual stats!
+    LaunchedEffect(presentedBookId) {
+        val openId = presentedBookId ?: return@LaunchedEffect
+        while (true) {
+            delay(60_000L)
+            val today = currentLocalEpochDay()
+            val nextDaily = dailyReadMinutes + (today to ((dailyReadMinutes[today] ?: 0) + 1))
+            dailyReadMinutes = nextDaily
+            saveDailyReadMinutes(nextDaily)
+            val curFlags = bookFlags[openId] ?: BookUserFlags()
+            val nextReadMs = curFlags.readTimeMillis + 60_000L
+            val nextFlags = bookFlags + (openId to curFlags.copy(readTimeMillis = nextReadMs))
+            bookFlags = nextFlags
+            saveBookFlags(nextFlags)
+            books = books.map { b ->
+                if (b.id == openId) b.copy(readTimeMillis = maxOf(b.readTimeMillis + 60_000L, nextReadMs)) else b
+            }
+        }
+    }
 
     fun applyRemoteProgress(
         bookId: String,
@@ -385,11 +429,23 @@ fun MiuixReaderApp() {
             .groupBy { BookFilenameParser.normalizedTitleKey(it.bookName) }
             .mapValues { (_, list) -> list.sumOf { it.readTime } }
 
+        // 0. Auto-import Android `bookSource.json` FIRST so all backup online books bind directly to their exact Android source!
+        var importedSourcesCount = 0
+        val activeSources = if (payload.bookSources.isNotEmpty()) {
+            val merged = BookSourceEngine.mergeSources(bookSources, payload.bookSources)
+            importedSourcesCount = payload.bookSources.size
+            bookSources = merged
+            BookSourceEngine.saveSources(merged)
+            merged
+        } else {
+            bookSources
+        }
+
         val updatedProgress = progressMap.toMutableMap()
         val updatedFlags = bookFlags.toMutableMap()
         var matchedBooksCount = 0
 
-        // 1. Update existing real local books on iPhone
+        // 1. Update existing real local/online books on iPhone (preserving exact Android source & coverUrl!)
         val realLocalKeys = mutableSetOf<String>()
         val updatedExistingBooks = books.map { local ->
             if (local.sampleContent != null) return@map local
@@ -417,6 +473,11 @@ fun MiuixReaderApp() {
                 val finalName = match.name.ifBlank { local.name }
                 val finalAuthor = match.author.ifBlank { local.author }
                 val finalReadTime = maxOf(local.readTimeMillis, syncedReadTime)
+                val matchedSrc = if (match.origin != LegadoBook.ORIGIN_LOCAL_BOOK) {
+                    BookSourceEngine.findMatchingSource(activeSources, match.origin, match.originName)
+                } else {
+                    null
+                }
 
                 updatedProgress[local.id] = LegadoBookProgress(
                     name = finalName,
@@ -438,6 +499,18 @@ fun MiuixReaderApp() {
                     totalChapters = finalTotal,
                     durChapterTime = finalTime,
                     readTimeMillis = finalReadTime,
+                    originSourceUrl = if (local.isOnlineBook) {
+                        matchedSrc?.bookSourceUrl ?: match.origin.takeIf { it != LegadoBook.ORIGIN_LOCAL_BOOK && it.isNotBlank() } ?: local.originSourceUrl
+                    } else {
+                        local.originSourceUrl
+                    },
+                    originSourceName = if (local.isOnlineBook) {
+                        matchedSrc?.bookSourceName ?: match.originName.ifBlank { local.originSourceName }
+                    } else {
+                        local.originSourceName
+                    },
+                    onlineTocUrl = match.tocUrl?.takeIf { it.isNotBlank() } ?: local.onlineTocUrl,
+                    coverUrl = match.coverUrl?.takeIf { it.isNotBlank() } ?: local.coverUrl,
                     syncedFromWebDav = true,
                 )
             } else if (syncedReadTime > local.readTimeMillis) {
@@ -449,16 +522,7 @@ fun MiuixReaderApp() {
             }
         }
 
-        // 2. Auto-import Android `bookSource.json` if present inside backup*.zip!
-        var importedSourcesCount = 0
-        if (payload.bookSources.isNotEmpty()) {
-            val merged = BookSourceEngine.mergeSources(bookSources, payload.bookSources)
-            importedSourcesCount = payload.bookSources.size
-            bookSources = merged
-            BookSourceEngine.saveSources(merged)
-        }
-
-        // 3. Restore missing Android bookshelf books directly onto the iOS bookshelf & upgrade old placeholders!
+        // 2. Restore missing Android bookshelf books directly onto the iOS bookshelf with exact Android source!
         val entriesToRestore = if (includeOnlineBooks) {
             payload.allBookshelfEntries
         } else {
@@ -479,13 +543,20 @@ fun MiuixReaderApp() {
             if (key.isEmpty() || key in realLocalKeys) return@forEachIndexed
 
             val isAndroidOnline = entry.origin != LegadoBook.ORIGIN_LOCAL_BOOK &&
-                entry.origin.startsWith("http", ignoreCase = true) &&
-                entry.bookUrl.startsWith("http", ignoreCase = true)
+                entry.origin.isNotBlank() &&
+                entry.bookUrl.isNotBlank() &&
+                !entry.bookUrl.startsWith("content://", ignoreCase = true) &&
+                !entry.bookUrl.startsWith("file://", ignoreCase = true) &&
+                !entry.bookUrl.startsWith("/")
 
             val readTime = readTimeByTitle[key] ?: 0L
 
             if (isAndroidOnline) {
-                val id = "online-${BookSourceEngine.cacheKeyFor(entry.origin, entry.bookUrl)}"
+                // Directly bind to the exact Android book source (normalizing trailing slashes / scheme / name)
+                val exactSource = BookSourceEngine.findMatchingSource(activeSources, entry.origin, entry.originName)
+                val boundSourceUrl = exactSource?.bookSourceUrl ?: entry.origin
+                val boundSourceName = exactSource?.bookSourceName ?: entry.originName
+                val id = "online-${BookSourceEngine.cacheKeyFor(boundSourceUrl, entry.bookUrl)}"
                 if (id in nextDeleted) nextDeleted = nextDeleted - id
 
                 // Upgrade any stale blue "android-$key" placeholder previously restored before v1.2.0!
@@ -505,10 +576,11 @@ fun MiuixReaderApp() {
                     id = id,
                     name = rawName,
                     author = entry.author.trim(),
-                    originSourceUrl = entry.origin,
+                    originSourceUrl = boundSourceUrl,
+                    originSourceName = boundSourceName,
                     onlineBookUrl = entry.bookUrl,
                     onlineTocUrl = entry.tocUrl?.takeIf { it.isNotBlank() } ?: existingOnline?.onlineTocUrl,
-                    coverUrl = entry.coverUrl,
+                    coverUrl = entry.coverUrl?.takeIf { it.isNotBlank() } ?: existingOnline?.coverUrl,
                     coverTintHex = tint,
                     durChapterIndex = entry.durChapterIndex,
                     durChapterPos = entry.durChapterPos,
@@ -606,24 +678,28 @@ fun MiuixReaderApp() {
     }
 
     fun triggerSingleBookWebDavSync(book: LocalBook, silent: Boolean = false) {
+        if (book.sampleContent != null) return
         val cfg = settings.toWebDavConfig()
         if (!cfg.isConfigured) {
-            if (!silent) statusMessage = "请先在「设置 -> WebDAV」填写服务器、账号与应用密码"
+            if (!silent) statusMessage = "请先在「设置 -> 同步与备份」配置 WebDAV"
             return
         }
         appScope.launch {
             if (!silent) statusMessage = "正在同步《${book.name}》进度…"
             when (val res = WebDavSyncEngine.syncBookProgress(cfg, book)) {
                 is SingleSyncResult.Pulled -> {
+                    dirtySyncBookIds = dirtySyncBookIds - book.id
                     applyRemoteProgress(book.id, res.progress, res.matchedName, res.matchedAuthor)
                     if (!silent) statusMessage = "已拉取云端最新进度：${res.progress.durChapterTitle ?: "第 ${res.progress.durChapterIndex + 1} 章"}"
                 }
 
                 is SingleSyncResult.Pushed -> {
+                    dirtySyncBookIds = dirtySyncBookIds - book.id
                     if (!silent) statusMessage = "已上传进度至云端：${book.name}"
                 }
 
                 SingleSyncResult.UpToDate -> {
+                    dirtySyncBookIds = dirtySyncBookIds - book.id
                     if (!silent) statusMessage = "云端与本地进度已一致：${book.name}"
                 }
 
@@ -634,19 +710,104 @@ fun MiuixReaderApp() {
         }
     }
 
-    // Idle background preload of the top 2 most recently read TXT/EPUB books so opening feels 0ms-instant!
-    LaunchedEffect(books, presentedBookId) {
+    fun triggerSelectiveWebDavSync(selectedIds: Set<String>?, silent: Boolean = false) {
+        val cfg = settings.toWebDavConfig()
+        if (!cfg.isConfigured) {
+            if (!silent) webDavStatusSummary = "请先配置 WebDAV 账号与密码"
+            return
+        }
+        if (isWebDavSyncing) return
+        val shelfBooksOnly = books.filter { it.sampleContent == null }
+        val targetSet = selectedIds?.intersect(shelfBooksOnly.map { it.id }.toSet())
+        if (targetSet != null && targetSet.isEmpty()) {
+            if (!silent) webDavStatusSummary = "没有需要同步的书籍"
+            return
+        }
+        isWebDavSyncing = true
+        if (!silent) {
+            webDavStatusSummary = if (targetSet == null) {
+                "正在同步书架全部 ${shelfBooksOnly.size} 本书籍进度…"
+            } else {
+                "正在同步选定的 ${targetSet.size} 本书籍进度…"
+            }
+        }
+        appScope.launch {
+            val summary = WebDavSyncEngine.syncSelectedBooks(cfg, shelfBooksOnly, targetSet)
+            summary.pulled.forEach { (bookId, pulled) ->
+                applyRemoteProgress(
+                    bookId = bookId,
+                    remote = pulled.progress,
+                    matchedName = pulled.matchedName,
+                    matchedAuthor = pulled.matchedAuthor,
+                )
+            }
+            if (summary.syncedIds.isNotEmpty()) {
+                dirtySyncBookIds = dirtySyncBookIds - summary.syncedIds
+            }
+            isWebDavSyncing = false
+            if (!silent) {
+                webDavStatusSummary = if (summary.errorMessage != null && summary.pulled.isEmpty() && summary.pushedCount == 0) {
+                    summary.errorMessage
+                } else {
+                    "同步完成：拉取 ${summary.pulled.size} 本 · 上传 ${summary.pushedCount} 本 · 已最新 ${summary.upToDateCount} 本"
+                }
+            }
+        }
+    }
+
+    // Active iOS lifecycle hook: sync bookshelf (dirty-only or all) immediately on Home / Lock Screen / App Switcher!
+    DisposableEffect(Unit) {
+        PlatformBridge.setAppBackgroundListener {
+            if (!settings.webDavAutoSyncProgress || !settings.autoSyncOnAppBackground) return@setAppBackgroundListener
+            val cfg = settings.toWebDavConfig()
+            if (!cfg.isConfigured) return@setAppBackgroundListener
+            val shelfIds = books.filter { it.sampleContent == null }.map { it.id }.toSet()
+            val candidateIds = if (settings.autoSyncDirtyOnly) {
+                val activeDirty = dirtySyncBookIds.toMutableSet()
+                presentedBookId?.let { activeDirty.add(it) }
+                activeDirty.intersect(shelfIds)
+            } else {
+                shelfIds
+            }
+            if (candidateIds.isNotEmpty()) {
+                triggerSelectiveWebDavSync(selectedIds = candidateIds, silent = true)
+            }
+        }
+        onDispose {
+            PlatformBridge.setAppBackgroundListener(null)
+        }
+    }
+
+    // Idle background preload of top 2 local TXT/EPUB + top 2 online books (TOC + surrounding chapters)!
+    LaunchedEffect(books, bookSources, presentedBookId) {
         if (presentedBookId != null) return@LaunchedEffect
         delay(450)
-        val candidates = books
+        val localCandidates = books
             .filter { (it.format == BookFormat.TXT || it.format == BookFormat.EPUB) && it.filePath != null }
             .sortedByDescending { if (it.isPinned) Long.MAX_VALUE else it.durChapterTime }
             .take(2)
         withContext(Dispatchers.Default) {
-            for (candidate in candidates) {
+            for (candidate in localCandidates) {
                 if (BookContentCache.get(candidate.id, candidate.tocRuleId) == null) {
                     runCatching { BookContentCache.loadAndCacheBlocking(candidate, candidate.tocRuleId) }
                 }
+            }
+        }
+
+        // Lightweight surrounding-chapter prewarm for top 2 online shelf books (skips if already cached on disk!)
+        if (bookSources.isNotEmpty()) {
+            val onlineCandidates = books
+                .filter { it.isOnlineBook }
+                .sortedByDescending { if (it.isPinned) Long.MAX_VALUE else it.durChapterTime }
+                .take(2)
+            for (candidate in onlineCandidates) {
+                if (presentedBookId != null) break
+                val src = BookSourceEngine.findMatchingSource(
+                    bookSources,
+                    candidate.originSourceUrl,
+                    candidate.originSourceName,
+                ) ?: continue
+                runCatching { BookSourceEngine.preloadSurroundingOnlineChapters(src, candidate) }
             }
         }
     }
@@ -661,7 +822,7 @@ fun MiuixReaderApp() {
             bookOpenAnim.snapTo(0f)
             // Kick off non-blocking WebDAV pull right away so synced progress arrives smoothly!
             if (settings.webDavAutoSyncProgress && settings.toWebDavConfig().isConfigured) {
-                books.firstOrNull { it.id == openingId }?.let { b ->
+                books.firstOrNull { it.id == openingId && it.sampleContent == null }?.let { b ->
                     triggerSingleBookWebDavSync(b, silent = true)
                 }
             }
@@ -699,10 +860,13 @@ fun MiuixReaderApp() {
             )
             presentedBookId = null
 
-            // Optional non-blocking WebDAV auto-sync on book close
-            if (settings.webDavAutoSyncProgress && settings.toWebDavConfig().isConfigured) {
-                books.firstOrNull { it.id == closingId }?.let { b ->
-                    triggerSingleBookWebDavSync(b, silent = true)
+            // Active non-blocking WebDAV auto-sync on book exit (respecting autoSyncOnBookExit & autoSyncDirtyOnly!)
+            if (settings.webDavAutoSyncProgress && settings.autoSyncOnBookExit && settings.toWebDavConfig().isConfigured) {
+                val shouldSync = !settings.autoSyncDirtyOnly || (closingId != null && closingId in dirtySyncBookIds)
+                if (shouldSync) {
+                    books.firstOrNull { it.id == closingId && it.sampleContent == null }?.let { b ->
+                        triggerSingleBookWebDavSync(b, silent = true)
+                    }
                 }
             }
         }
@@ -775,6 +939,7 @@ fun MiuixReaderApp() {
                     name = existing.name,
                     author = hit.author.ifBlank { existing.author },
                     originSourceUrl = hit.sourceUrl,
+                    originSourceName = hit.sourceName,
                     onlineBookUrl = hit.bookUrl,
                     onlineTocUrl = hit.tocUrl,
                     coverUrl = hit.coverUrl?.takeIf { it.isNotBlank() } ?: existing.coverUrl,
@@ -792,6 +957,7 @@ fun MiuixReaderApp() {
                 val updatedBook = existing.copy(
                     author = updatedRecord.author,
                     originSourceUrl = hit.sourceUrl,
+                    originSourceName = hit.sourceName,
                     onlineBookUrl = hit.bookUrl,
                     onlineTocUrl = hit.tocUrl,
                     coverUrl = updatedRecord.coverUrl,
@@ -808,6 +974,7 @@ fun MiuixReaderApp() {
                 name = hit.name,
                 author = hit.author.ifBlank { matchedPlaceholder?.author.orEmpty() },
                 originSourceUrl = hit.sourceUrl,
+                originSourceName = hit.sourceName,
                 onlineBookUrl = hit.bookUrl,
                 onlineTocUrl = hit.tocUrl,
                 coverUrl = hit.coverUrl,
@@ -872,6 +1039,7 @@ fun MiuixReaderApp() {
             name = book.name,
             author = hit.author.ifBlank { book.author },
             originSourceUrl = hit.sourceUrl,
+            originSourceName = hit.sourceName,
             onlineBookUrl = hit.bookUrl,
             onlineTocUrl = hit.tocUrl,
             coverUrl = hit.coverUrl?.takeIf { it.isNotBlank() } ?: book.coverUrl,
@@ -893,6 +1061,7 @@ fun MiuixReaderApp() {
                     author = nextRecord.author,
                     filePath = null,
                     originSourceUrl = hit.sourceUrl,
+                    originSourceName = hit.sourceName,
                     onlineBookUrl = hit.bookUrl,
                     onlineTocUrl = hit.tocUrl,
                     coverUrl = nextRecord.coverUrl,
@@ -1136,6 +1305,8 @@ fun MiuixReaderApp() {
                                             }
                                         },
                                         onOpenBook = { book, coverRect ->
+                                            // Prevent click-through onto Bookshelf while another book is opening/loading!
+                                            if (targetOpenBookId != null || presentedBookId != null) return@BookshelfScreen
                                             statusMessage = null
                                             if (book.isCloudPlaceholder) {
                                                 cloudBindStatus = null
@@ -1160,7 +1331,7 @@ fun MiuixReaderApp() {
                                         onUploadBookWebDav = { book ->
                                             val cfg = settings.toWebDavConfig()
                                             if (!cfg.isConfigured) {
-                                                statusMessage = "请先在「设置 -> WebDAV」配置账号密码"
+                                                statusMessage = "请先在「设置 -> 同步与备份」配置 WebDAV"
                                             } else {
                                                 appScope.launch {
                                                     statusMessage = "正在上传《${book.name}》至云端 books/…"
@@ -1171,6 +1342,78 @@ fun MiuixReaderApp() {
                                                     )
                                                 }
                                             }
+                                        },
+                                        onPickCustomCover = { book ->
+                                            PlatformBridge.pickCoverImage { bytes ->
+                                                if (bytes != null) {
+                                                    val decoded = BookCoverCache.setCustomCoverBytes(book.id, bytes)
+                                                    statusMessage = if (decoded != null) {
+                                                        "已更新自定义封面：${book.name}"
+                                                    } else {
+                                                        "所选图片无法解码，请换一张图片重试"
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onUseSourceCover = { book ->
+                                            appScope.launch {
+                                                statusMessage = "正在获取书源封面：${book.name}…"
+                                                BookCoverCache.clearCustomCover(book.id)
+                                                var targetCoverUrl = book.coverUrl?.takeIf { it.startsWith("http", ignoreCase = true) }
+                                                if (targetCoverUrl == null && book.isOnlineBook) {
+                                                    val src = BookSourceEngine.findMatchingSource(
+                                                        bookSources,
+                                                        book.originSourceUrl,
+                                                        book.originSourceName,
+                                                    )
+                                                    if (src != null && !book.onlineBookUrl.isNullOrBlank()) {
+                                                        val info = BookSourceEngine.fetchBookInfo(
+                                                            src,
+                                                            OnlineSearchBook(
+                                                                sourceUrl = src.bookSourceUrl,
+                                                                sourceName = src.bookSourceName,
+                                                                name = book.name,
+                                                                author = book.author,
+                                                                bookUrl = book.onlineBookUrl,
+                                                                tocUrl = book.onlineTocUrl,
+                                                            ),
+                                                        ).getOrNull()
+                                                        targetCoverUrl = info?.coverUrl?.takeIf { it.startsWith("http", ignoreCase = true) }
+                                                        if (targetCoverUrl != null) {
+                                                            books = books.map { b ->
+                                                                if (b.id == book.id) b.copy(coverUrl = targetCoverUrl) else b
+                                                            }
+                                                            persistedOnlineBooks = persistedOnlineBooks.map { r ->
+                                                                if (r.id == book.id) r.copy(coverUrl = targetCoverUrl) else r
+                                                            }
+                                                            savePersistedOnlineBooks(persistedOnlineBooks)
+                                                        }
+                                                    }
+                                                }
+                                                if (targetCoverUrl == null) {
+                                                    statusMessage = "当前书源未提供封面地址，可从相册自选图片"
+                                                } else {
+                                                    val bmp = BookCoverCache.loadRemoteCover(targetCoverUrl, referer = book.originSourceUrl)
+                                                    if (bmp != null) {
+                                                        BookCoverCache.invalidateBook(book.id)
+                                                        statusMessage = "已应用书源封面：${book.name}"
+                                                    } else {
+                                                        statusMessage = "书源封面图片下载失败，可尝试从相册自选"
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onResetCover = { book ->
+                                            BookCoverCache.clearCustomCover(book.id)
+                                            if (!book.coverUrl.isNullOrBlank()) {
+                                                books = books.map { b -> if (b.id == book.id) b.copy(coverUrl = null) else b }
+                                                persistedOnlineBooks = persistedOnlineBooks.map { r ->
+                                                    if (r.id == book.id) r.copy(coverUrl = null) else r
+                                                }
+                                                savePersistedOnlineBooks(persistedOnlineBooks)
+                                            }
+                                            BookCoverCache.invalidateBook(book.id)
+                                            statusMessage = "已恢复默认精装封面：${book.name}"
                                         },
                                         onDeleteBook = { book ->
                                             deleteBook(book)
@@ -1187,6 +1430,40 @@ fun MiuixReaderApp() {
                                         autoSearchToken = discoverAutoSearchToken,
                                         bindingCloudBookName = pendingSearchBindBook?.name,
                                         onClearBindMode = { pendingSearchBindBook = null },
+                                        onNavigateToSourceSettings = {
+                                            openSourceManagerToken++
+                                            selectedTab = 3
+                                        },
+                                        onAddOnlineBookToShelf = { hit, openNow ->
+                                            addOnlineBookToShelf(hit, openImmediately = openNow)
+                                        },
+                                        onRemoveBookFromShelf = { book ->
+                                            deleteBook(book)
+                                        },
+                                    )
+
+                                    2 -> StatsScreen(
+                                        books = books,
+                                        dailyReadMinutes = dailyReadMinutes,
+                                        blurEnabled = settings.enableSoftGlowBlur,
+                                        isLandscape16x9 = isLandscape16x9,
+                                        sharedBackdrop = null,
+                                    )
+
+                                    else -> SettingsScreen(
+                                        settings = settings,
+                                        books = books,
+                                        dirtyBookIds = dirtySyncBookIds,
+                                        sources = bookSources,
+                                        openSourceManagerToken = openSourceManagerToken,
+                                        isLandscape16x9 = isLandscape16x9,
+                                        sharedBackdrop = null,
+                                        webDavStatusSummary = webDavStatusSummary,
+                                        isWebDavSyncing = isWebDavSyncing,
+                                        onUpdateSettings = { updateSettings(it) },
+                                        onSyncWebDavBooks = { selectedIds ->
+                                            triggerSelectiveWebDavSync(selectedIds = selectedIds, silent = false)
+                                        },
                                         onImportSources = { incoming, originLabel ->
                                             val merged = BookSourceEngine.mergeSources(bookSources, incoming)
                                             bookSources = merged
@@ -1208,54 +1485,6 @@ fun MiuixReaderApp() {
                                         onClearAllSources = {
                                             bookSources = emptyList()
                                             BookSourceEngine.saveSources(emptyList())
-                                        },
-                                        onAddOnlineBookToShelf = { hit, openNow ->
-                                            addOnlineBookToShelf(hit, openImmediately = openNow)
-                                        },
-                                        onRemoveBookFromShelf = { book ->
-                                            deleteBook(book)
-                                        },
-                                    )
-
-                                    2 -> StatsScreen(
-                                        books = books,
-                                        blurEnabled = settings.enableSoftGlowBlur,
-                                        isLandscape16x9 = isLandscape16x9,
-                                        sharedBackdrop = null,
-                                    )
-
-                                    else -> SettingsScreen(
-                                        settings = settings,
-                                        isLandscape16x9 = isLandscape16x9,
-                                        sharedBackdrop = null,
-                                        webDavStatusSummary = webDavStatusSummary,
-                                        isWebDavSyncing = isWebDavSyncing,
-                                        onUpdateSettings = { updateSettings(it) },
-                                        onSyncAllWebDav = {
-                                            val cfg = settings.toWebDavConfig()
-                                            if (!cfg.isConfigured) {
-                                                webDavStatusSummary = "请先点击上方完成 WebDAV 账号配置"
-                                                return@SettingsScreen
-                                            }
-                                            isWebDavSyncing = true
-                                            webDavStatusSummary = "正在智能匹配并同步书籍进度…"
-                                            appScope.launch {
-                                                val summary = WebDavSyncEngine.syncAllBooks(cfg, books)
-                                                summary.pulled.forEach { (bookId, pulled) ->
-                                                    applyRemoteProgress(
-                                                        bookId = bookId,
-                                                        remote = pulled.progress,
-                                                        matchedName = pulled.matchedName,
-                                                        matchedAuthor = pulled.matchedAuthor,
-                                                    )
-                                                }
-                                                isWebDavSyncing = false
-                                                webDavStatusSummary = if (summary.errorMessage != null && summary.pulled.isEmpty() && summary.pushedCount == 0) {
-                                                    summary.errorMessage
-                                                } else {
-                                                    "同步完成：拉取 ${summary.pulled.size} 本 · 上传 ${summary.pushedCount} 本 · 已最新 ${summary.upToDateCount} 本"
-                                                }
-                                            }
                                         },
                                         onAndroidBackupRestored = { payload, includeOnline ->
                                             applyAndroidBackup(payload, includeOnlineBooks = includeOnline)
@@ -1343,6 +1572,19 @@ fun MiuixReaderApp() {
                             derivedStateOf { bookOpenAnim.value < 0.84f }
                         }
 
+                        // Full-screen touch barrier prevents taps during opening/loading from leaking to Bookshelf!
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .pointerInput(presentedBook.id) {
+                                    awaitPointerEventScope {
+                                        while (true) {
+                                            awaitPointerEvent().changes.forEach { it.consume() }
+                                        }
+                                    }
+                                },
+                        )
+
                         // HyperOS 3 1/8x Downsampled Pyramid Background Blur (64x fewer pixels than full-res BlurEffect!)
                         if (showTransitionBackdrop) {
                             val scrimColors = BlurDefaults.blurColors(
@@ -1369,11 +1611,36 @@ fun MiuixReaderApp() {
                             )
                         }
 
-                        // Reader with HyperOS 3 Frame-Calibrated Nonlinear Mask (decoupled pos/W/H + squircle corners!)
+                        // Reader with HyperOS 3 Nonlinear Mask + Subtle iOS-style 3D Trapezoidal Perspective Tilt!
                         val paperBg = settings.palette.background
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .graphicsLayer {
+                                    val clampedP = bookOpenAnim.value.coerceIn(0f, 1f)
+                                    if (clampedP in 0.002f..0.996f) {
+                                        val frame = computeHyperOsCardFrame(
+                                            rawP = bookOpenAnim.value,
+                                            isClosing = isClosing,
+                                            startRect = startRect,
+                                            screenW = rootWidthPx.coerceAtLeast(1f),
+                                            screenH = rootHeightPx.coerceAtLeast(1f),
+                                            densityPx = this.density,
+                                        )
+                                        val tiltWave = sin(clampedP.toDouble() * PI).toFloat()
+                                        val relX = ((startRect.center.x / rootWidthPx.coerceAtLeast(1f)) - 0.5f) * 2f
+                                        transformOrigin = TransformOrigin(
+                                            ((frame.left + frame.width / 2f) / rootWidthPx.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f),
+                                            ((frame.top + frame.height / 2f) / rootHeightPx.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f),
+                                        )
+                                        cameraDistance = 14f * this.density
+                                        rotationY = -relX * 7.2f * tiltWave
+                                        rotationX = (if (isClosing) -4.2f else 5.2f) * tiltWave
+                                    } else {
+                                        rotationX = 0f
+                                        rotationY = 0f
+                                    }
+                                }
                                 .drawWithContent {
                                     val rawP = bookOpenAnim.value
                                     val clampedP = rawP.coerceIn(0f, 1f)
@@ -1442,6 +1709,7 @@ fun MiuixReaderApp() {
                                         isClosing = isClosing,
                                         onProgressChanged = { pageIdx, totalPages, pageLabel ->
                                             val now = PlatformBridge.currentTimeMillis()
+                                            dirtySyncBookIds = dirtySyncBookIds + presentedBook.id
                                             val updatedProgress = LegadoBookProgress(
                                                 name = presentedBook.name,
                                                 author = presentedBook.author,
@@ -1476,9 +1744,11 @@ fun MiuixReaderApp() {
                                         settings = settings,
                                         isLandscape16x9 = isLandscape16x9,
                                         deferLoading = isOpeningAnim,
-                                        onlineBookSource = presentedBook.originSourceUrl?.let { srcUrl ->
-                                            bookSources.firstOrNull { it.bookSourceUrl == srcUrl }
-                                        },
+                                        onlineBookSource = BookSourceEngine.findMatchingSource(
+                                            bookSources,
+                                            presentedBook.originSourceUrl,
+                                            presentedBook.originSourceName,
+                                        ),
                                         allBookSources = bookSources,
                                         onSwitchOnlineSource = { hit ->
                                             switchBookOnlineSource(presentedBook, hit)
@@ -1487,6 +1757,7 @@ fun MiuixReaderApp() {
                                         onProgressChanged = { chIdx, charOffset, chTitle, total, userMoved ->
                                             val latestBook = books.firstOrNull { it.id == presentedBook.id } ?: presentedBook
                                             if (userMoved) {
+                                                dirtySyncBookIds = dirtySyncBookIds + presentedBook.id
                                                 val now = PlatformBridge.currentTimeMillis()
                                                 val updatedProgress = LegadoBookProgress(
                                                     name = latestBook.name,
@@ -1536,10 +1807,12 @@ fun MiuixReaderApp() {
                             }
                         }
 
-                        // Solid Matte Flying Book Cover: pixel-locked to Reader Mask frame!
+                        // Solid Matte Flying Book Cover: pixel-locked to Reader Mask frame + matching 3D perspective tilt!
                         if (showCoverOverlay) {
-                            val startWidthDp = with(density) { startRect.width.coerceAtLeast(48f).toDp() }
-                            val startHeightDp = with(density) { startRect.height.coerceAtLeast(64f).toDp() }
+                            val startW = startRect.width.coerceAtLeast(48f)
+                            val startH = startRect.height.coerceAtLeast(64f)
+                            val startWidthDp = with(density) { startW.toDp() }
+                            val startHeightDp = with(density) { startH.toDp() }
                             FlyingBookCoverCard(
                                 book = presentedBook,
                                 modifier = Modifier
@@ -1555,11 +1828,16 @@ fun MiuixReaderApp() {
                                             screenH = rootHeightPx,
                                             densityPx = this.density,
                                         )
-                                        transformOrigin = TransformOrigin(0f, 0f)
-                                        translationX = frame.left
-                                        translationY = frame.top
-                                        scaleX = frame.width / startRect.width.coerceAtLeast(48f)
-                                        scaleY = frame.height / startRect.height.coerceAtLeast(64f)
+                                        val tiltWave = sin(clampedP.toDouble() * PI).toFloat()
+                                        val relX = ((startRect.center.x / rootWidthPx.coerceAtLeast(1f)) - 0.5f) * 2f
+                                        transformOrigin = TransformOrigin.Center
+                                        translationX = frame.left + (frame.width - startW) / 2f
+                                        translationY = frame.top + (frame.height - startH) / 2f
+                                        scaleX = frame.width / startW
+                                        scaleY = frame.height / startH
+                                        cameraDistance = 14f * this.density
+                                        rotationY = -relX * 7.2f * tiltWave
+                                        rotationX = (if (isClosing) -4.2f else 5.2f) * tiltWave
                                         alpha = if (isClosing) {
                                             // Frame 221..223: fades IN smoothly over p=0.54..0.28, 100% SOLID for final glide!
                                             ((0.54f - clampedP) / 0.26f).coerceIn(0f, 1f)
@@ -1820,7 +2098,8 @@ private fun FlyingBookCoverCard(
         refinedCoverColors(book.coverTintHex, book.id)
     }
     val coverShape = RoundedCornerShape(13.dp)
-    val coverBitmap = remember(book.id) { BookCoverCache.getBitmap(book.id) }
+    val coverVer = BookCoverCache.version
+    val coverBitmap = remember(book.id, coverVer) { BookCoverCache.getBitmap(book.id) }
     Box(
         modifier = modifier
             .clip(coverShape)

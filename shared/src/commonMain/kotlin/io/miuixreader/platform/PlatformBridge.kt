@@ -53,8 +53,19 @@ expect object PlatformBridge {
     fun renderPdfCoverThumbnail(filePath: String, maxWidthPx: Int = 300): ByteArray?
     fun inspectPdfDocument(filePath: String): PdfDocumentInfo?
     fun pickTextDocument(onPicked: (String?) -> Unit)
+    fun pickCoverImage(onPicked: (ByteArray?) -> Unit)
     fun saveAppDataFile(relativePath: String, content: String): Boolean
     fun readAppDataFile(relativePath: String): String?
+    fun saveAppDataBytes(relativePath: String, bytes: ByteArray): Boolean
+    fun readAppDataBytes(relativePath: String): ByteArray?
+    fun deleteAppDataFile(relativePath: String): Boolean
+    fun setAppBackgroundListener(listener: (() -> Unit)?)
+    fun httpGetBytes(
+        urlString: String,
+        headers: Map<String, String> = emptyMap(),
+        timeoutSeconds: Double = 12.0,
+        onResult: (ByteArray?) -> Unit,
+    )
     fun evaluateLegadoJs(
         script: String,
         result: String,

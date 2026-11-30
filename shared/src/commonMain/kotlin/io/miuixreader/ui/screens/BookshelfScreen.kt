@@ -108,6 +108,9 @@ fun BookshelfScreen(
     onToggleFavorite: (LocalBook) -> Unit,
     onSyncBookWebDav: (LocalBook) -> Unit,
     onUploadBookWebDav: (LocalBook) -> Unit,
+    onPickCustomCover: (LocalBook) -> Unit = {},
+    onUseSourceCover: (LocalBook) -> Unit = {},
+    onResetCover: (LocalBook) -> Unit = {},
     onDeleteBook: (LocalBook) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -115,6 +118,7 @@ fun BookshelfScreen(
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showSortPopup by remember { mutableStateOf(false) }
     var longPressedBook by remember { mutableStateOf<LocalBook?>(null) }
+    var showCoverSubMenu by remember { mutableStateOf(false) }
 
     val localBackdrop = sharedBackdrop ?: rememberLayerBackdrop()
     val density = LocalDensity.current
@@ -360,75 +364,158 @@ fun BookshelfScreen(
             )
         }
 
-        // Long-Press Book Action Sheet
+        // Long-Press Book Action Sheet with smooth AnimatedContent sub-page for Cover Settings
         val targetBook = longPressedBook
         OverlayBottomSheet(
             show = targetBook != null,
-            title = targetBook?.name ?: "书籍操作",
+            title = if (showCoverSubMenu) "封面设置 · ${targetBook?.name.orEmpty()}" else (targetBook?.name ?: "书籍操作"),
             insideMargin = DpSize(16.dp, 0.dp),
             defaultWindowInsetsPadding = false,
-            onDismissRequest = { longPressedBook = null },
+            onDismissRequest = {
+                longPressedBook = null
+                showCoverSubMenu = false
+            },
         ) {
             if (targetBook != null) {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = navBarBottomDp + 24.dp),
-                ) {
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column {
-                            ArrowPreference(
-                                title = if (targetBook.isPinned) "取消置顶" else "置顶书籍",
-                                summary = if (targetBook.isPinned) "恢复按当前排序规则排列" else "将本书固定在书架最前方",
-                                onClick = {
-                                    PlatformBridge.hapticLight()
-                                    onTogglePin(targetBook)
-                                    longPressedBook = null
-                                },
+                AnimatedContent(
+                    targetState = showCoverSubMenu,
+                    transitionSpec = {
+                        val dir = if (targetState) 1 else -1
+                        (slideInHorizontally(tween(260, easing = HyperOsMotion.EaseOutQuint)) { dir * it / 3 } +
+                            fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)))
+                            .togetherWith(
+                                slideOutHorizontally(tween(200, easing = HyperOsMotion.EaseOutQuint)) { -dir * it / 4 } +
+                                    fadeOut(tween(150)),
                             )
-                            ArrowPreference(
-                                title = if (targetBook.isFavorite) "取消收藏" else "加入收藏",
-                                summary = if (targetBook.isFavorite) "从「收藏」分组移除" else "标记星标并在「收藏」分类中快速访问",
-                                onClick = {
-                                    PlatformBridge.hapticLight()
-                                    onToggleFavorite(targetBook)
-                                    longPressedBook = null
-                                },
-                            )
-                            ArrowPreference(
-                                title = "主动同步进度（WebDAV）",
-                                summary = "双向比对云端 bookProgress 时间戳，同步最新进度",
-                                onClick = {
-                                    PlatformBridge.hapticLight()
-                                    onSyncBookWebDav(targetBook)
-                                    longPressedBook = null
-                                },
-                            )
-                            if (targetBook.filePath != null) {
+                    },
+                    label = "bookActionSubMenu",
+                ) { inCoverMenu ->
+                    if (!inCoverMenu) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = navBarBottomDp + 24.dp),
+                        ) {
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column {
+                                    ArrowPreference(
+                                        title = if (targetBook.isPinned) "取消置顶" else "置顶书籍",
+                                        summary = if (targetBook.isPinned) "恢复按当前排序规则排列" else "将本书固定在书架最前方",
+                                        onClick = {
+                                            PlatformBridge.hapticLight()
+                                            onTogglePin(targetBook)
+                                            longPressedBook = null
+                                        },
+                                    )
+                                    ArrowPreference(
+                                        title = if (targetBook.isFavorite) "取消收藏" else "加入收藏",
+                                        summary = if (targetBook.isFavorite) "从「收藏」分组移除" else "标记星标并在「收藏」分类中快速访问",
+                                        onClick = {
+                                            PlatformBridge.hapticLight()
+                                            onToggleFavorite(targetBook)
+                                            longPressedBook = null
+                                        },
+                                    )
+                                    ArrowPreference(
+                                        title = "封面设置",
+                                        summary = "使用书源封面、从相册自选图片或恢复精装封面",
+                                        onClick = {
+                                            PlatformBridge.hapticLight()
+                                            showCoverSubMenu = true
+                                        },
+                                    )
+                                    ArrowPreference(
+                                        title = "主动同步进度",
+                                        summary = "双向比对云端进度并更新至最新章节",
+                                        onClick = {
+                                            PlatformBridge.hapticLight()
+                                            onSyncBookWebDav(targetBook)
+                                            longPressedBook = null
+                                        },
+                                    )
+                                    if (targetBook.filePath != null) {
+                                        ArrowPreference(
+                                            title = "上传本书到云端 books/",
+                                            summary = "备份本地书籍文件至 WebDAV 目录",
+                                            onClick = {
+                                                PlatformBridge.hapticLight()
+                                                onUploadBookWebDav(targetBook)
+                                                longPressedBook = null
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+
+                            Card(modifier = Modifier.fillMaxWidth()) {
                                 ArrowPreference(
-                                    title = "上传本书到云端 books/",
-                                    summary = "备份本地书籍文件至 Legado 互通 WebDAV 目录",
+                                    title = "删除书籍",
+                                    summary = if (targetBook.filePath != null) "移出书架并删除本地沙盒原文件" else "从书架移除本书",
                                     onClick = {
-                                        PlatformBridge.hapticLight()
-                                        onUploadBookWebDav(targetBook)
+                                        PlatformBridge.hapticMedium()
+                                        onDeleteBook(targetBook)
                                         longPressedBook = null
                                     },
                                 )
                             }
                         }
-                    }
-
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        ArrowPreference(
-                            title = "删除书籍",
-                            summary = if (targetBook.filePath != null) "移出书架并删除本地沙盒原文件" else "从书架移除该示例书籍",
-                            onClick = {
-                                PlatformBridge.hapticMedium()
-                                onDeleteBook(targetBook)
-                                longPressedBook = null
-                            },
-                        )
+                    } else {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = navBarBottomDp + 24.dp),
+                        ) {
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column {
+                                    ArrowPreference(
+                                        title = "使用书源封面",
+                                        summary = if (!targetBook.coverUrl.isNullOrBlank()) {
+                                            "拉取并应用当前书源提供的封面图片"
+                                        } else {
+                                            "自动从书源拉取本书封面并应用"
+                                        },
+                                        onClick = {
+                                            PlatformBridge.hapticLight()
+                                            onUseSourceCover(targetBook)
+                                            showCoverSubMenu = false
+                                            longPressedBook = null
+                                        },
+                                    )
+                                    ArrowPreference(
+                                        title = "从相册选择自定义封面",
+                                        summary = "打开系统相册选取任意图片设为封面",
+                                        onClick = {
+                                            PlatformBridge.hapticLight()
+                                            onPickCustomCover(targetBook)
+                                            showCoverSubMenu = false
+                                            longPressedBook = null
+                                        },
+                                    )
+                                    ArrowPreference(
+                                        title = "恢复默认精装封面",
+                                        summary = "清除自定义图片，恢复莫兰迪精装封面",
+                                        onClick = {
+                                            PlatformBridge.hapticLight()
+                                            onResetCover(targetBook)
+                                            showCoverSubMenu = false
+                                            longPressedBook = null
+                                        },
+                                    )
+                                }
+                            }
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                ArrowPreference(
+                                    title = "返回上一级",
+                                    summary = "回到书籍操作菜单",
+                                    onClick = {
+                                        PlatformBridge.hapticLight()
+                                        showCoverSubMenu = false
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -485,19 +572,16 @@ private fun BookGridItem(
     }
     val coverShape = RoundedCornerShape(13.dp)
     var coverBounds by remember { mutableStateOf<Rect?>(null) }
-    var coverBitmap by remember(book.id, book.filePath) {
+    val coverVer = BookCoverCache.version
+    var coverBitmap by remember(book.id, book.filePath, book.coverUrl, coverVer) {
         mutableStateOf<ImageBitmap?>(BookCoverCache.getBitmap(book.id))
     }
-    LaunchedEffect(book.id, book.filePath) {
-        if (book.filePath != null && book.format != BookFormat.TXT) {
-            val (checked, cached) = BookCoverCache.getIfChecked(book.id)
-            if (checked) {
-                coverBitmap = cached
-            } else {
-                coverBitmap = withContext(Dispatchers.Default) {
-                    BookCoverCache.loadOrGetBlocking(book)
-                }
-            }
+    LaunchedEffect(book.id, book.filePath, book.coverUrl, coverVer) {
+        val (checked, cached) = BookCoverCache.getIfChecked(book.id)
+        if (checked) {
+            coverBitmap = cached
+        } else {
+            coverBitmap = BookCoverCache.loadBookCover(book)
         }
     }
 
@@ -731,19 +815,16 @@ private fun BookListItem(
         refinedCoverColors(book.coverTintHex, book.id)
     }
     var thumbBounds by remember { mutableStateOf<Rect?>(null) }
-    var coverBitmap by remember(book.id, book.filePath) {
+    val coverVer = BookCoverCache.version
+    var coverBitmap by remember(book.id, book.filePath, book.coverUrl, coverVer) {
         mutableStateOf<ImageBitmap?>(BookCoverCache.getBitmap(book.id))
     }
-    LaunchedEffect(book.id, book.filePath) {
-        if (book.filePath != null && book.format != BookFormat.TXT) {
-            val (checked, cached) = BookCoverCache.getIfChecked(book.id)
-            if (checked) {
-                coverBitmap = cached
-            } else {
-                coverBitmap = withContext(Dispatchers.Default) {
-                    BookCoverCache.loadOrGetBlocking(book)
-                }
-            }
+    LaunchedEffect(book.id, book.filePath, book.coverUrl, coverVer) {
+        val (checked, cached) = BookCoverCache.getIfChecked(book.id)
+        if (checked) {
+            coverBitmap = cached
+        } else {
+            coverBitmap = BookCoverCache.loadBookCover(book)
         }
     }
 

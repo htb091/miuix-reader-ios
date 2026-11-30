@@ -110,12 +110,15 @@ import io.miuixreader.ui.miuix.GlassHighlightSize
 import io.miuixreader.ui.miuix.HyperOsMotion
 import io.miuixreader.ui.miuix.MiuixGlassDropdownPreference
 import io.miuixreader.ui.miuix.MiuixSegmentedTabs
+import io.miuixreader.ui.miuix.MiuixVerticalFastScroller
 import io.miuixreader.ui.miuix.hyperOsPressScale
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
 import io.miuixreader.ui.theme.ReaderSettings
 import io.miuixreader.ui.theme.ReadingPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -330,30 +333,42 @@ fun TxtReaderScreen(
         isLoadingBook = false
     }
 
-    // Online chapter fetcher + automatic next-3-chapter pre-cache (0ms instant page turns!)
+    // Online chapter fetcher: prioritizes current chapter first (0ms disk hit if prewarmed),
+    // then preloads surrounding chapters (-2, -1, +1, +2, +3) concurrently in background!
     LaunchedEffect(isOnlineMode, currentChapterIdx, onlineChapters.size, onlineBookSource?.bookSourceUrl, onlineCacheKey) {
         if (!isOnlineMode || onlineChapters.isEmpty()) return@LaunchedEffect
         val src = onlineBookSource ?: return@LaunchedEffect
-        val indicesToLoad = buildList {
-            add(currentChapterIdx)
-            if (currentChapterIdx + 1 in onlineChapters.indices) add(currentChapterIdx + 1)
-            if (currentChapterIdx + 2 in onlineChapters.indices) add(currentChapterIdx + 2)
-            if (currentChapterIdx + 3 in onlineChapters.indices) add(currentChapterIdx + 3)
-            if (currentChapterIdx - 1 in onlineChapters.indices) add(currentChapterIdx - 1)
-        }
-        for (idx in indicesToLoad) {
-            if (onlineChapterTexts[idx] != null) continue
-            val ch = onlineChapters.getOrNull(idx) ?: continue
-            val res = BookSourceEngine.fetchChapterContent(src, ch, onlineCacheKey)
+
+        // 1. Load current chapter with highest priority so正文 renders immediately
+        val curIdx = currentChapterIdx
+        if (curIdx in onlineChapters.indices && onlineChapterTexts[curIdx] == null) {
+            val curCh = onlineChapters[curIdx]
+            val res = BookSourceEngine.fetchChapterContent(src, curCh, onlineCacheKey)
             val body = res.fold(
                 onSuccess = { it },
-                onFailure = { err ->
-                    if (idx == currentChapterIdx) "本章加载失败：${err.message ?: "请检查网络或切换书源"}" else null
-                },
+                onFailure = { err -> "本章加载失败：${err.message ?: "请检查网络或切换书源"}" },
             )
-            if (body != null) {
-                onlineChapterTexts[idx] = body
-                onlineContentVersion++
+            onlineChapterTexts[curIdx] = body
+            onlineContentVersion++
+        }
+
+        // 2. Preload surrounding chapters (+1, +2, +3, -1, -2) concurrently in small waves
+        val surroundIndices = listOf(curIdx + 1, curIdx - 1, curIdx + 2, curIdx + 3, curIdx - 2)
+            .filter { it in onlineChapters.indices && onlineChapterTexts[it] == null }
+        if (surroundIndices.isNotEmpty()) {
+            coroutineScope {
+                surroundIndices.chunked(2).forEach { batch ->
+                    batch.map { idx ->
+                        async {
+                            val ch = onlineChapters.getOrNull(idx) ?: return@async
+                            val body = BookSourceEngine.fetchChapterContent(src, ch, onlineCacheKey).getOrNull()
+                            if (body != null) {
+                                onlineChapterTexts[idx] = body
+                                onlineContentVersion++
+                            }
+                        }
+                    }.forEach { it.await() }
+                }
             }
         }
     }
@@ -551,7 +566,11 @@ fun TxtReaderScreen(
                 }
             }
 
-            val safePageIdx = currentPageInChapter.coerceIn(0, (currentPages.size - 1).coerceAtLeast(0))
+            val safePageIdx = if (jumpToLastPageOnChapterChange && currentPages.isNotEmpty()) {
+                currentPages.lastIndex
+            } else {
+                currentPageInChapter.coerceIn(0, (currentPages.size - 1).coerceAtLeast(0))
+            }
             val currentPage = currentPages.getOrNull(safePageIdx)
             val previousPage: PaginatedPage? = if (safePageIdx > 0) {
                 currentPages.getOrNull(safePageIdx - 1)
@@ -600,6 +619,7 @@ fun TxtReaderScreen(
                             currentPageInChapter = safePageIdx - 1
                         } else if (currentChapterIdx > 0) {
                             jumpToLastPageOnChapterChange = true
+                            prevChapterLastPage?.let { currentPageInChapter = it.pageIndexInChapter }
                             currentChapterIdx--
                         }
                     }
@@ -1987,7 +2007,7 @@ fun TxtReaderScreen(
             }
         }
 
-        // Full-Height TOC OverlayBottomSheet with Miuix Quick-Scrub Slider & Reverse Toggle
+        // Full-Height TOC OverlayBottomSheet with Sleek Right-Edge Vertical Fast-Scroller & Reverse Toggle
         OverlayBottomSheet(
             show = showTocSheet,
             title = "目录 · 共 ${chapters.size} 章",
@@ -2005,16 +2025,6 @@ fun TxtReaderScreen(
             val tocListState = rememberLazyListState(
                 initialFirstVisibleItemIndex = (currentDisplayPos - 3).coerceAtLeast(0),
             )
-            var tocSliderPos by remember(chapters.size, tocReversed) {
-                mutableFloatStateOf(currentDisplayPos.toFloat())
-            }
-            LaunchedEffect(tocListState.firstVisibleItemIndex) {
-                if (displayChapters.isNotEmpty()) {
-                    tocSliderPos = tocListState.firstVisibleItemIndex
-                        .coerceIn(0, displayChapters.lastIndex)
-                        .toFloat()
-                }
-            }
 
             Column(
                 modifier = Modifier
@@ -2070,96 +2080,66 @@ fun TxtReaderScreen(
                     }
                 }
 
-                LazyColumn(
-                    state = tocListState,
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    contentPadding = PaddingValues(top = 2.dp, bottom = 10.dp),
+                Box(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth(),
+                        .fillMaxWidth()
+                        .padding(bottom = navBarBottomDp + 16.dp),
                 ) {
-                    items(displayChapters, key = { it.index }) { chapter ->
-                        val isCurrent = chapter.index == currentChapterIdx
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (isCurrent) MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                    else Color.Transparent,
-                                )
-                                .clickable {
-                                    PlatformBridge.hapticLight()
-                                    currentChapterIdx = chapter.index
-                                    currentPageInChapter = 0
-                                    showTocSheet = false
-                                    showHud = false
-                                }
-                                .padding(horizontal = 12.dp, vertical = 12.dp),
-                        ) {
-                            Text(
-                                text = chapter.title,
-                                fontSize = 14.sp,
-                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (isCurrent) {
-                                    MiuixTheme.colorScheme.primary
-                                } else {
-                                    MiuixTheme.colorScheme.onSurface
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-
-                if (displayChapters.size > 1) {
-                    val maxSlider = (displayChapters.size - 1).coerceAtLeast(1).toFloat()
-                    val previewIdx = tocSliderPos.roundToInt().coerceIn(0, displayChapters.lastIndex)
-                    val previewChapter = displayChapters.getOrNull(previewIdx)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp, bottom = navBarBottomDp + 18.dp),
+                    LazyColumn(
+                        state = tocListState,
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        contentPadding = PaddingValues(top = 2.dp, bottom = 12.dp, end = 16.dp),
+                        modifier = Modifier.fillMaxSize(),
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(bottom = 4.dp),
-                        ) {
-                            Text(
-                                text = previewChapter?.title ?: "",
-                                fontSize = 11.sp,
-                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "第 ${(previewChapter?.index ?: 0) + 1} / ${chapters.size} 章",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = MiuixTheme.colorScheme.primary,
-                            )
+                        items(displayChapters, key = { it.index }) { chapter ->
+                            val isCurrent = chapter.index == currentChapterIdx
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (isCurrent) MiuixTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                        else Color.Transparent,
+                                    )
+                                    .clickable {
+                                        PlatformBridge.hapticLight()
+                                        currentChapterIdx = chapter.index
+                                        currentPageInChapter = 0
+                                        showTocSheet = false
+                                        showHud = false
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 12.dp),
+                            ) {
+                                Text(
+                                    text = chapter.title,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isCurrent) {
+                                        MiuixTheme.colorScheme.primary
+                                    } else {
+                                        MiuixTheme.colorScheme.onSurface
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                        Slider(
-                            value = tocSliderPos.coerceIn(0f, maxSlider),
-                            onValueChange = { v ->
-                                tocSliderPos = v
-                                val target = v.roundToInt().coerceIn(0, displayChapters.lastIndex)
-                                coroutineScope.launch {
-                                    tocListState.scrollToItem(target)
-                                }
-                            },
-                            valueRange = 0f..maxSlider,
-                        )
                     }
-                } else {
-                    Spacer(modifier = Modifier.height(navBarBottomDp + 18.dp))
+
+                    MiuixVerticalFastScroller(
+                        listState = tocListState,
+                        itemCount = displayChapters.size,
+                        previewLabelForIndex = { idx ->
+                            val ch = displayChapters.getOrNull(idx)
+                            if (ch != null) {
+                                "第 ${ch.index + 1} 章 · ${ch.title.take(14)}"
+                            } else {
+                                ""
+                            }
+                        },
+                    )
                 }
             }
         }

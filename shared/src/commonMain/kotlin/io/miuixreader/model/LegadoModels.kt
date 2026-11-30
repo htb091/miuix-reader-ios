@@ -134,6 +134,7 @@ data class LocalBook(
     val syncedFromWebDav: Boolean = false,
     val isCloudPlaceholder: Boolean = false,
     val originSourceUrl: String? = null,
+    val originSourceName: String = "",
     val onlineBookUrl: String? = null,
     val onlineTocUrl: String? = null,
     val coverUrl: String? = null,

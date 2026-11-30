@@ -18,6 +18,7 @@ import platform.Foundation.NSFileManager
 import platform.Foundation.NSHTTPURLResponse
 import platform.Foundation.NSISOLatin1StringEncoding
 import platform.Foundation.NSMutableURLRequest
+import platform.Foundation.NSNotificationCenter
 import platform.Foundation.NSString
 import platform.Foundation.NSURL
 import platform.Foundation.NSURLSession
@@ -36,11 +37,21 @@ import platform.Foundation.writeToFile
 import platform.PDFKit.PDFDocument
 import platform.PDFKit.PDFOutline
 import platform.UIKit.UIApplication
+import platform.UIKit.UIApplicationDidEnterBackgroundNotification
+import platform.UIKit.UIApplicationWillResignActiveNotification
+import platform.UIKit.UIBackgroundTaskIdentifier
+import platform.UIKit.UIBackgroundTaskInvalid
 import platform.UIKit.UIDocumentPickerDelegateProtocol
 import platform.UIKit.UIDocumentPickerViewController
+import platform.UIKit.UIImage
 import platform.UIKit.UIImageJPEGRepresentation
+import platform.UIKit.UIImagePickerController
+import platform.UIKit.UIImagePickerControllerDelegateProtocol
+import platform.UIKit.UIImagePickerControllerOriginalImage
+import platform.UIKit.UIImagePickerControllerSourceType
 import platform.UIKit.UIImpactFeedbackGenerator
 import platform.UIKit.UIImpactFeedbackStyle
+import platform.UIKit.UINavigationControllerDelegateProtocol
 import platform.UIKit.UIViewController
 import platform.UIKit.UIWindow
 import platform.UIKit.UIWindowScene
@@ -55,12 +66,59 @@ import platform.posix.memcpy
 
 actual object PlatformBridge {
 
-    // Strong reference prevents GC while UIDocumentPickerViewController holds a weak delegate
+    // Strong reference prevents GC while UIDocumentPickerViewController / UIImagePickerController holds a weak delegate
     private var activePickerDelegate: NSObject? = null
     private var openInListener: ((ImportedBookFile) -> Unit)? = null
     private var statusBarStyleHandler: ((Boolean) -> Unit)? = null
     private var lastDarkIcons: Boolean = true
     private var jsEvaluator: ((String, String, String, String, String, String, (String, String) -> String) -> String?)? = null
+    private var bgListener: (() -> Unit)? = null
+    private var bgObserversInstalled: Boolean = false
+    private var lastBgFireMs: Long = 0L
+
+    actual fun setAppBackgroundListener(listener: (() -> Unit)?) {
+        bgListener = listener
+        if (listener != null && !bgObserversInstalled) {
+            bgObserversInstalled = true
+            val center = NSNotificationCenter.defaultCenter
+            val trigger: () -> Unit = {
+                val now = currentTimeMillis()
+                // Debounce resignActive + didEnterBackground pair fired ~50ms apart
+                if (now - lastBgFireMs >= 1500L) {
+                    lastBgFireMs = now
+                    val app = UIApplication.sharedApplication
+                    var bgTaskId: UIBackgroundTaskIdentifier = UIBackgroundTaskInvalid
+                    bgTaskId = app.beginBackgroundTaskWithExpirationHandler {
+                        if (bgTaskId != UIBackgroundTaskInvalid) {
+                            app.endBackgroundTask(bgTaskId)
+                            bgTaskId = UIBackgroundTaskInvalid
+                        }
+                    }
+                    runCatching { bgListener?.invoke() }
+                    if (bgTaskId != UIBackgroundTaskInvalid) {
+                        val taskToEnd = bgTaskId
+                        // Give WebDAV PUT up to 10s before releasing background task
+                        platform.darwin.dispatch_after(
+                            platform.darwin.dispatch_time(0uL, 10_000_000_000L),
+                            dispatch_get_main_queue(),
+                        ) {
+                            app.endBackgroundTask(taskToEnd)
+                        }
+                    }
+                }
+            }
+            center.addObserverForName(
+                name = UIApplicationWillResignActiveNotification,
+                `object` = null,
+                queue = null,
+            ) { _ -> trigger() }
+            center.addObserverForName(
+                name = UIApplicationDidEnterBackgroundNotification,
+                `object` = null,
+                queue = null,
+            ) { _ -> trigger() }
+        }
+    }
 
     fun setJsEvaluator(
         handler: ((String, String, String, String, String, String, (String, String) -> String) -> String?)?,
@@ -344,6 +402,123 @@ actual object PlatformBridge {
         val fullPath = "$docsPath/miuix_data/$cleanRel"
         val data = NSData.dataWithContentsOfFile(fullPath) ?: return null
         return decodeTextData(data)
+    }
+
+    actual fun saveAppDataBytes(relativePath: String, bytes: ByteArray): Boolean {
+        val fm = NSFileManager.defaultManager
+        val docsUrl = fm.URLsForDirectory(NSDocumentDirectory, inDomains = NSUserDomainMask)
+            .firstOrNull() as? NSURL ?: return false
+        val docsPath = docsUrl.path ?: return false
+        val cleanRel = relativePath.replace('\\', '/').trimStart('/')
+        val fullPath = "$docsPath/miuix_data/$cleanRel"
+        val parentDir = fullPath.substringBeforeLast('/', "")
+        if (parentDir.isNotEmpty() && !fm.fileExistsAtPath(parentDir)) {
+            fm.createDirectoryAtPath(
+                path = parentDir,
+                withIntermediateDirectories = true,
+                attributes = null,
+                error = null,
+            )
+        }
+        return byteArrayToNsData(bytes).writeToFile(fullPath, atomically = true)
+    }
+
+    actual fun readAppDataBytes(relativePath: String): ByteArray? {
+        val fm = NSFileManager.defaultManager
+        val docsUrl = fm.URLsForDirectory(NSDocumentDirectory, inDomains = NSUserDomainMask)
+            .firstOrNull() as? NSURL ?: return null
+        val docsPath = docsUrl.path ?: return null
+        val cleanRel = relativePath.replace('\\', '/').trimStart('/')
+        val fullPath = "$docsPath/miuix_data/$cleanRel"
+        val data = NSData.dataWithContentsOfFile(fullPath) ?: return null
+        return nsDataToByteArray(data)
+    }
+
+    actual fun deleteAppDataFile(relativePath: String): Boolean {
+        val fm = NSFileManager.defaultManager
+        val docsUrl = fm.URLsForDirectory(NSDocumentDirectory, inDomains = NSUserDomainMask)
+            .firstOrNull() as? NSURL ?: return false
+        val docsPath = docsUrl.path ?: return false
+        val cleanRel = relativePath.replace('\\', '/').trimStart('/')
+        val fullPath = "$docsPath/miuix_data/$cleanRel"
+        return if (fm.fileExistsAtPath(fullPath)) {
+            fm.removeItemAtPath(fullPath, error = null)
+        } else {
+            false
+        }
+    }
+
+    actual fun pickCoverImage(onPicked: (ByteArray?) -> Unit) {
+        dispatch_async(dispatch_get_main_queue()) {
+            val presenter = topViewController()
+            if (presenter == null) {
+                onPicked(null)
+                return@dispatch_async
+            }
+            val picker = UIImagePickerController()
+            picker.sourceType = UIImagePickerControllerSourceType.UIImagePickerControllerSourceTypePhotoLibrary
+            picker.allowsEditing = false
+
+            val delegate = object : NSObject(), UIImagePickerControllerDelegateProtocol, UINavigationControllerDelegateProtocol {
+                override fun imagePickerController(
+                    picker: UIImagePickerController,
+                    didFinishPickingMediaWithInfo: Map<Any?, *>,
+                ) {
+                    activePickerDelegate = null
+                    val img = didFinishPickingMediaWithInfo[UIImagePickerControllerOriginalImage] as? UIImage
+                    val bytes = img?.let { UIImageJPEGRepresentation(it, 0.82) }?.let { nsDataToByteArray(it) }
+                    picker.dismissViewControllerAnimated(true) {
+                        onPicked(bytes)
+                    }
+                }
+
+                override fun imagePickerControllerDidCancel(picker: UIImagePickerController) {
+                    activePickerDelegate = null
+                    picker.dismissViewControllerAnimated(true) {
+                        onPicked(null)
+                    }
+                }
+            }
+            activePickerDelegate = delegate
+            picker.delegate = delegate
+            presenter.presentViewController(picker, animated = true, completion = null)
+        }
+    }
+
+    actual fun httpGetBytes(
+        urlString: String,
+        headers: Map<String, String>,
+        timeoutSeconds: Double,
+        onResult: (ByteArray?) -> Unit,
+    ) {
+        val nsUrl = NSURL.URLWithString(urlString)
+        if (nsUrl == null) {
+            dispatch_async(dispatch_get_main_queue()) { onResult(null) }
+            return
+        }
+        val request = NSMutableURLRequest.requestWithURL(nsUrl)
+        request.setHTTPMethod("GET")
+        request.setTimeoutInterval(timeoutSeconds.coerceIn(4.0, 20.0))
+        var hasUa = false
+        headers.forEach { (k, v) ->
+            if (k.equals("User-Agent", ignoreCase = true)) hasUa = true
+            request.setValue(v, forHTTPHeaderField = k)
+        }
+        if (!hasUa) {
+            request.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
+                forHTTPHeaderField = "User-Agent",
+            )
+        }
+        val task = NSURLSession.sharedSession.dataTaskWithRequest(request) { data, response, error ->
+            val httpResp = response as? NSHTTPURLResponse
+            val ok = error == null && httpResp != null && httpResp.statusCode in 200..299 && data != null && data.length > 0uL
+            val bytes = if (ok && data != null) nsDataToByteArray(data) else null
+            dispatch_async(dispatch_get_main_queue()) {
+                onResult(bytes)
+            }
+        }
+        task.resume()
     }
 
     actual fun httpRequest(

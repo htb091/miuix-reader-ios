@@ -17,6 +17,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -40,6 +41,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -48,10 +50,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -95,6 +100,7 @@ import androidx.compose.ui.util.fastRoundToInt
 import androidx.compose.ui.util.lerp
 import io.miuixreader.platform.PlatformBridge
 import io.miuixreader.ui.icons.MiuixReaderIcons
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
 import top.yukonga.miuix.kmp.basic.DropdownArrowEndAction
@@ -1332,4 +1338,147 @@ fun refinedCoverColors(seedHex: Long, bookKey: String): Pair<Color, Color> {
         else -> kotlin.math.abs(bookKey.hashCode()) % RefinedBookCoverPalettes.size
     }
     return RefinedBookCoverPalettes[legacyIdx]
+}
+
+/**
+ * Sleek right-edge vertical fast-scroller progress bar for long chapter TOC lists:
+ * - Slim 4dp pill track & thumb on the right edge (widens smoothly to 6.5dp while scrubbing).
+ * - Comfortable 22dp touch target for effortless one-handed thumb scrubbing on iPhone SE 3.
+ * - Floating preview pill displays current scrubbed chapter title & index while dragging.
+ */
+@Composable
+fun MiuixVerticalFastScroller(
+    listState: LazyListState,
+    itemCount: Int,
+    previewLabelForIndex: (Int) -> String,
+    modifier: Modifier = Modifier,
+) {
+    if (itemCount <= 6) return
+    val scope = rememberCoroutineScope()
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    val scrollFraction by remember(listState, itemCount) {
+        derivedStateOf {
+            val maxFirst = (itemCount - 1).coerceAtLeast(1)
+            (listState.firstVisibleItemIndex.toFloat() / maxFirst.toFloat()).coerceIn(0f, 1f)
+        }
+    }
+    val activeFraction = if (isDragging) dragFraction else scrollFraction
+    val thumbWidth by animateDpAsState(
+        targetValue = if (isDragging) 6.5.dp else 4.dp,
+        animationSpec = HyperOsMotion.snappySpring(),
+        label = "fastScrollThumbWidth",
+    )
+    val thumbAlpha by animateFloatAsState(
+        targetValue = if (isDragging || listState.isScrollInProgress) 0.95f else 0.52f,
+        animationSpec = tween(180),
+        label = "fastScrollThumbAlpha",
+    )
+
+    BoxWithConstraints(
+        modifier = modifier.fillMaxSize(),
+    ) {
+        val density = LocalDensity.current
+        val trackHeightPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
+        val thumbHeightDp = 42.dp
+        val thumbHeightPx = with(density) { thumbHeightDp.toPx() }
+        val usableTravelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(1f)
+        val thumbTopPx = usableTravelPx * activeFraction
+        val thumbTopDp = with(density) { thumbTopPx.toDp() }
+
+        fun scrubToOffsetY(yPx: Float) {
+            val frac = ((yPx - thumbHeightPx / 2f) / usableTravelPx).coerceIn(0f, 1f)
+            dragFraction = frac
+            val targetIdx = (frac * (itemCount - 1)).fastRoundToInt().coerceIn(0, itemCount - 1)
+            scope.launch {
+                listState.scrollToItem(targetIdx)
+            }
+        }
+
+        // Touch & drag hit column along the right edge ONLY (never blocks list scrolling!)
+        Box(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .width(24.dp)
+                .pointerInput(itemCount, usableTravelPx) {
+                    detectTapGestures { offset ->
+                        PlatformBridge.hapticLight()
+                        scrubToOffsetY(offset.y)
+                    }
+                }
+                .pointerInput(itemCount, usableTravelPx) {
+                    detectVerticalDragGestures(
+                        onDragStart = { startOffset ->
+                            PlatformBridge.hapticLight()
+                            isDragging = true
+                            scrubToOffsetY(startOffset.y)
+                        },
+                        onVerticalDrag = { change, _ ->
+                            change.consume()
+                            scrubToOffsetY(change.position.y)
+                        },
+                        onDragEnd = { isDragging = false },
+                        onDragCancel = { isDragging = false },
+                    )
+                },
+        ) {
+            // Subtle slim track rail
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(end = 3.dp, top = 6.dp, bottom = 6.dp)
+                    .width(2.dp)
+                    .fillMaxHeight()
+                    .clip(CircleShape)
+                    .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.08f)),
+            )
+
+            // Active draggable pill thumb
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset(y = thumbTopDp)
+                    .padding(end = 2.dp)
+                    .width(thumbWidth)
+                    .height(thumbHeightDp)
+                    .clip(CircleShape)
+                    .background(
+                        if (isDragging) {
+                            MiuixTheme.colorScheme.primary
+                        } else {
+                            MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = thumbAlpha)
+                        },
+                    ),
+            )
+        }
+
+        // Floating chapter preview bubble while scrubbing
+        if (isDragging) {
+            val previewIdx = (dragFraction * (itemCount - 1)).fastRoundToInt().coerceIn(0, itemCount - 1)
+            val bubbleY = with(density) {
+                (thumbTopPx - 2.dp.toPx()).coerceIn(0f, (trackHeightPx - 36.dp.toPx()).coerceAtLeast(0f)).toDp()
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(end = 32.dp)
+                    .offset(y = bubbleY)
+                    .shadow(8.dp, RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MiuixTheme.colorScheme.primary)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    text = previewLabelForIndex(previewIdx),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MiuixTheme.colorScheme.onPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
 }
