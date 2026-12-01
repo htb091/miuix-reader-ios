@@ -39,7 +39,7 @@ final class FolioTtsRuntime: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                         rate: Float(rateStr) ?? 1.0,
                         pitch: Float(pitchStr) ?? 1.0,
                         volume: Float(volumeStr) ?? 1.0,
-                        onDone: onDone
+                        onDone: { ok in _ = onDone(ok) }
                     )
                 }
             },
@@ -49,7 +49,7 @@ final class FolioTtsRuntime: NSObject, AVSpeechSynthesizerDelegate, AVAudioPlaye
                         base64Str: base64Str,
                         rate: Float(rateStr) ?? 1.0,
                         volume: Float(volumeStr) ?? 1.0,
-                        onDone: onDone
+                        onDone: { ok in _ = onDone(ok) }
                     )
                 }
             },
