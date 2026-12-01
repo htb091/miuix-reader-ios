@@ -14,7 +14,7 @@ object LegadoTxtTocEngine {
         LegadoTxtTocRule(
             id = 1L,
             name = "目录(去空白) 第X章/节/卷/回",
-            rule = """(?m)^[ \t\u3000]{0,4}(?:第[\s]{0,4}[\d〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[\s]{0,4}(?:章|节|卷|集|部|篇|回)).{0,36}$""",
+            rule = """(?m)^[ \t\u3000]{0,4}(?:序章|楔子|正文(?!完|结)|终章|后记|尾声|番外|第[\s]{0,4}[\d〇零一二两三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾佰仟]+[\s]{0,4}(?:章|节(?!课)|卷|集(?![合和])|部(?![分门])|篇(?!张)|回)).{0,32}$""",
             example = "第一章 启程",
         ),
         LegadoTxtTocRule(
@@ -63,13 +63,26 @@ object LegadoTxtTocEngine {
             chosenRule = explicitRule
             matches = safeFindAll(explicitRule.rule, text)
         } else {
+            // Prioritize canonical Legado `第X章` rules (id 1..2) when they clearly match (>= 3 chapters)
+            // so numbered lists (`1.`) or Chinese ordinals (`一、`) in body prose never inflate chapter counts!
             var bestRule: LegadoTxtTocRule? = null
             var bestMatches: List<MatchResult> = emptyList()
-            for (rule in enabledRules) {
+            val primaryRules = enabledRules.filter { it.id == 1L || it.id == 2L }
+            for (rule in primaryRules) {
                 val found = safeFindAll(rule.rule, text)
                 if (found.size > bestMatches.size) {
                     bestRule = rule
                     bestMatches = found
+                }
+            }
+            if (bestMatches.size < 3) {
+                for (rule in enabledRules) {
+                    if (rule in primaryRules) continue
+                    val found = safeFindAll(rule.rule, text)
+                    if (found.size > bestMatches.size) {
+                        bestRule = rule
+                        bestMatches = found
+                    }
                 }
             }
             chosenRule = bestRule

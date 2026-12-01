@@ -1,6 +1,7 @@
 package io.miuixreader.engine.sync
 
 import io.miuixreader.engine.source.BookSourceEngine
+import io.miuixreader.model.BookChapter
 import io.miuixreader.model.LegadoBook
 import io.miuixreader.model.LegadoBookProgress
 import io.miuixreader.model.LegadoBookSource
@@ -52,10 +53,18 @@ sealed interface SingleSyncResult {
         val progress: LegadoBookProgress,
         val matchedName: String? = null,
         val matchedAuthor: String? = null,
+        val calibratedOffset: Int? = null,
     ) : SingleSyncResult
 
-    data class Pushed(val progress: LegadoBookProgress) : SingleSyncResult
-    data object UpToDate : SingleSyncResult
+    data class Pushed(
+        val progress: LegadoBookProgress,
+        val calibratedOffset: Int? = null,
+    ) : SingleSyncResult
+
+    data class UpToDate(
+        val calibratedOffset: Int? = null,
+    ) : SingleSyncResult
+
     data class Error(val message: String) : SingleSyncResult
 }
 
@@ -65,6 +74,7 @@ data class BatchSyncResult(
     val upToDateCount: Int,
     val failedCount: Int,
     val syncedIds: Set<String> = emptySet(),
+    val calibratedOffsets: Map<String, Int> = emptyMap(),
     val errorMessage: String? = null,
 )
 
@@ -224,12 +234,17 @@ object WebDavSyncEngine {
     }
 
     /**
-     * Bidirectional timestamp-based single-book progress sync with smart Android filename matching.
+     * Bidirectional timestamp-based single-book progress sync with smart Android filename matching
+     * and automatic Android <-> iOS chapter-index offset calibration (so Android Legado's
+     * index-only `AppWebDav.downloadAllBookProgress()` never jumps ahead or behind when local/online
+     * TOC chapter counts differ slightly between iOS and Android!).
      */
     suspend fun syncBookProgress(
         config: WebDavConfig,
         book: LocalBook,
         cachedRemoteFiles: List<String>? = null,
+        androidIndexOffset: Int = 0,
+        localChapters: List<BookChapter>? = null,
     ): SingleSyncResult {
         if (!config.isConfigured) {
             return SingleSyncResult.Error("尚未配置 WebDAV 账号密码，请前往「设置」配置")
@@ -258,10 +273,39 @@ object WebDavSyncEngine {
             null
         }
 
+        // Self-calibrate `remoteIdx - localIdx` whenever remote has a chapter title and iOS has the TOC!
+        // This is idempotent for BOTH Android-written and calibrated-iOS-written progress files.
+        var calibratedOffset: Int? = null
+        val effectiveOffset = if (
+            remoteProgress != null &&
+            !remoteProgress.durChapterTitle.isNullOrBlank() &&
+            !localChapters.isNullOrEmpty()
+        ) {
+            val hintLocalIdx = (remoteProgress.durChapterIndex - androidIndexOffset)
+                .coerceIn(0, localChapters.lastIndex)
+            val match = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
+                chapters = localChapters,
+                fallbackIndex = hintLocalIdx,
+                targetTitle = remoteProgress.durChapterTitle,
+            )
+            if (match.matchedByTitle) {
+                val measured = remoteProgress.durChapterIndex - match.index
+                calibratedOffset = measured
+                measured
+            } else {
+                androidIndexOffset
+            }
+        } else {
+            androidIndexOffset
+        }
+
         val cleanLocalAuthor = if (book.author == "本地文件") "" else book.author
+        // Convert iOS local chapter index to Android's exact TOC index space before comparing or uploading!
+        val wireChapterIndex = (book.durChapterIndex + effectiveOffset).coerceAtLeast(0)
         val localProgress = book.toLegadoProgress().copy(
             name = remoteProgress?.name?.takeIf { it.isNotBlank() } ?: book.name,
             author = remoteProgress?.author?.takeIf { it.isNotBlank() } ?: cleanLocalAuthor,
+            durChapterIndex = wireChapterIndex,
         )
 
         val localIsUnread = book.durChapterIndex == 0 && book.durChapterPos == 0
@@ -287,18 +331,19 @@ object WebDavSyncEngine {
                 (remoteProgress.durChapterTitle.isNullOrBlank() || remoteProgress.durChapterTitle == localProgress.durChapterTitle)
 
             if (samePosition && remoteProgress.durChapterTime >= localProgress.durChapterTime) {
-                return SingleSyncResult.UpToDate
+                return SingleSyncResult.UpToDate(calibratedOffset = calibratedOffset)
             }
             if (remoteIsNewer) {
                 return SingleSyncResult.Pulled(
                     progress = remoteProgress,
                     matchedName = remoteProgress.name.takeIf { it.isNotBlank() },
                     matchedAuthor = remoteProgress.author.takeIf { it.isNotBlank() },
+                    calibratedOffset = calibratedOffset,
                 )
             }
         } else if (localIsUnread && book.durChapterTime == 0L) {
             // Unread local book with no cloud entry yet: don't pollute WebDAV with empty 0-progress JSON!
-            return SingleSyncResult.UpToDate
+            return SingleSyncResult.UpToDate(calibratedOffset = calibratedOffset)
         }
 
         if (getResp.statusCode == 404) {
@@ -314,14 +359,24 @@ object WebDavSyncEngine {
             contentType = "application/json; charset=utf-8",
         )
         return if (putResp.statusCode in 200..299) {
-            SingleSyncResult.Pushed(localProgress)
+            SingleSyncResult.Pushed(localProgress, calibratedOffset = calibratedOffset)
         } else {
             SingleSyncResult.Error("上传进度失败 (HTTP ${putResp.statusCode})")
         }
     }
 
-    suspend fun syncAllBooks(config: WebDavConfig, books: List<LocalBook>): BatchSyncResult =
-        syncSelectedBooks(config = config, books = books, selectedIds = null)
+    suspend fun syncAllBooks(
+        config: WebDavConfig,
+        books: List<LocalBook>,
+        offsetProvider: (LocalBook) -> Int = { 0 },
+        chaptersProvider: (LocalBook) -> List<BookChapter>? = { null },
+    ): BatchSyncResult = syncSelectedBooks(
+        config = config,
+        books = books,
+        selectedIds = null,
+        offsetProvider = offsetProvider,
+        chaptersProvider = chaptersProvider,
+    )
 
     /**
      * Syncs only bookshelf books (skipping built-in sample books); if `selectedIds` is non-null,
@@ -331,19 +386,21 @@ object WebDavSyncEngine {
         config: WebDavConfig,
         books: List<LocalBook>,
         selectedIds: Set<String>? = null,
+        offsetProvider: (LocalBook) -> Int = { 0 },
+        chaptersProvider: (LocalBook) -> List<BookChapter>? = { null },
     ): BatchSyncResult {
         if (!config.isConfigured) {
-            return BatchSyncResult(emptyMap(), 0, 0, 0, emptySet(), "尚未配置 WebDAV")
+            return BatchSyncResult(emptyMap(), 0, 0, 0, emptySet(), emptyMap(), "尚未配置 WebDAV")
         }
         val targets = books.filter { book ->
             book.sampleContent == null && (selectedIds == null || book.id in selectedIds)
         }
         if (targets.isEmpty()) {
-            return BatchSyncResult(emptyMap(), 0, 0, 0, emptySet(), null)
+            return BatchSyncResult(emptyMap(), 0, 0, 0, emptySet(), emptyMap(), null)
         }
         val prep = testAndPrepare(config)
         if (prep.isFailure) {
-            return BatchSyncResult(emptyMap(), 0, 0, targets.size, emptySet(), prep.exceptionOrNull()?.message)
+            return BatchSyncResult(emptyMap(), 0, 0, targets.size, emptySet(), emptyMap(), prep.exceptionOrNull()?.message)
         }
 
         // Single PROPFIND for all cloud progress files so matching is fast & fuzzy-capable!
@@ -351,24 +408,36 @@ object WebDavSyncEngine {
 
         val pulled = mutableMapOf<String, SingleSyncResult.Pulled>()
         val syncedIds = mutableSetOf<String>()
+        val calibratedOffsets = mutableMapOf<String, Int>()
         var pushed = 0
         var upToDate = 0
         var failed = 0
         var firstError: String? = null
 
         for (book in targets) {
-            when (val res = syncBookProgress(config, book, cachedRemoteFiles = remoteFiles)) {
+            when (
+                val res = syncBookProgress(
+                    config = config,
+                    book = book,
+                    cachedRemoteFiles = remoteFiles,
+                    androidIndexOffset = offsetProvider(book),
+                    localChapters = chaptersProvider(book),
+                )
+            ) {
                 is SingleSyncResult.Pulled -> {
                     pulled[book.id] = res
                     syncedIds.add(book.id)
+                    res.calibratedOffset?.let { calibratedOffsets[book.id] = it }
                 }
                 is SingleSyncResult.Pushed -> {
                     pushed++
                     syncedIds.add(book.id)
+                    res.calibratedOffset?.let { calibratedOffsets[book.id] = it }
                 }
-                SingleSyncResult.UpToDate -> {
+                is SingleSyncResult.UpToDate -> {
                     upToDate++
                     syncedIds.add(book.id)
+                    res.calibratedOffset?.let { calibratedOffsets[book.id] = it }
                 }
                 is SingleSyncResult.Error -> {
                     failed++
@@ -382,6 +451,7 @@ object WebDavSyncEngine {
             upToDateCount = upToDate,
             failedCount = failed,
             syncedIds = syncedIds,
+            calibratedOffsets = calibratedOffsets,
             errorMessage = firstError,
         )
     }

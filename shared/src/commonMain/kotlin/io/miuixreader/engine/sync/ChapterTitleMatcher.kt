@@ -16,15 +16,26 @@ object ChapterTitleMatcher {
     )
     private val PUNCT_SPACE_REGEX = Regex("""[\s\u3000·•\-—–_.,，。:：!！?？'"“”‘’()（）\[\]【】《》]+""")
 
+    data class ChapterMatchResult(
+        val index: Int,
+        val matchedByTitle: Boolean,
+    )
+
     fun resolveChapterIndex(
         chapters: List<BookChapter>,
         fallbackIndex: Int,
         targetTitle: String?,
-    ): Int {
-        if (chapters.isEmpty()) return 0
+    ): Int = resolveChapterIndexWithConfidence(chapters, fallbackIndex, targetTitle).index
+
+    fun resolveChapterIndexWithConfidence(
+        chapters: List<BookChapter>,
+        fallbackIndex: Int,
+        targetTitle: String?,
+    ): ChapterMatchResult {
+        if (chapters.isEmpty()) return ChapterMatchResult(0, matchedByTitle = false)
         val clampedFallback = fallbackIndex.coerceIn(0, chapters.lastIndex)
         val cleanTarget = targetTitle?.trim().orEmpty()
-        if (cleanTarget.isEmpty()) return clampedFallback
+        if (cleanTarget.isEmpty()) return ChapterMatchResult(clampedFallback, matchedByTitle = false)
 
         val targetNorm = normalize(cleanTarget)
         val targetNum = extractChapterNumber(cleanTarget)
@@ -33,7 +44,7 @@ object ChapterTitleMatcher {
         // 1. Check if fallbackIndex ALREADY matches targetTitle (fast path!)
         val fallbackChapter = chapters[clampedFallback]
         if (matchesTitleOrNumber(fallbackChapter.title, targetNorm, targetNum, targetSub)) {
-            return clampedFallback
+            return ChapterMatchResult(clampedFallback, matchedByTitle = true)
         }
 
         // 2. Exact normalized title match across the entire book (closest to fallbackIndex if duplicates)
@@ -41,7 +52,8 @@ object ChapterTitleMatcher {
             normalize(chapters[idx].title) == targetNorm && targetNorm.isNotEmpty()
         }
         if (exactMatches.isNotEmpty()) {
-            return exactMatches.minByOrNull { abs(it - clampedFallback) } ?: exactMatches.first()
+            val best = exactMatches.minByOrNull { abs(it - clampedFallback) } ?: exactMatches.first()
+            return ChapterMatchResult(best, matchedByTitle = true)
         }
 
         // 3. Match by extracted chapter number (supports both "第495章" and "第四百九十五章"!)
@@ -56,9 +68,10 @@ object ChapterTitleMatcher {
                         val candSub = extractSubtitle(chapters[idx].title)
                         candSub.isNotEmpty() && (candSub == targetSub || candSub.contains(targetSub) || targetSub.contains(candSub))
                     }
-                    if (numAndSub != null) return numAndSub
+                    if (numAndSub != null) return ChapterMatchResult(numAndSub, matchedByTitle = true)
                 }
-                return numberMatches.minByOrNull { abs(it - clampedFallback) } ?: numberMatches.first()
+                val best = numberMatches.minByOrNull { abs(it - clampedFallback) } ?: numberMatches.first()
+                return ChapterMatchResult(best, matchedByTitle = true)
             }
         }
 
@@ -71,11 +84,12 @@ object ChapterTitleMatcher {
                     (candNorm.length >= 2 && (candNorm.contains(targetSub) || targetSub.contains(candNorm)))
             }
             if (subMatches.isNotEmpty()) {
-                return subMatches.minByOrNull { abs(it - clampedFallback) } ?: subMatches.first()
+                val best = subMatches.minByOrNull { abs(it - clampedFallback) } ?: subMatches.first()
+                return ChapterMatchResult(best, matchedByTitle = true)
             }
         }
 
-        return clampedFallback
+        return ChapterMatchResult(clampedFallback, matchedByTitle = false)
     }
 
     private fun matchesTitleOrNumber(

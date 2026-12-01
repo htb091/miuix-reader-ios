@@ -159,6 +159,10 @@ fun TxtReaderScreen(
     deferLoading: Boolean = false,
     onlineBookSource: LegadoBookSource? = null,
     allBookSources: List<LegadoBookSource> = emptyList(),
+    androidIndexOffset: Int = 0,
+    pendingSyncAnchorRemoteIndex: Int? = null,
+    pendingSyncAnchorRemoteTitle: String? = null,
+    onSyncAnchorCalibrated: (remoteIndex: Int, resolvedLocalIndex: Int, matchedTitle: String) -> Unit = { _, _, _ -> },
     onSwitchOnlineSource: (OnlineSearchBook) -> Unit = {},
     onUpdateSettings: (ReaderSettings) -> Unit,
     onProgressChanged: (chapterIndex: Int, charOffset: Int, chapterTitle: String, totalChapters: Int, userMoved: Boolean) -> Unit,
@@ -294,12 +298,24 @@ fun TxtReaderScreen(
                     ),
                 )
                 initialAnchorResolved = true
-                currentChapterIdx = ChapterTitleMatcher.resolveChapterIndex(
+                val resolvedOnline = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
                     chapters = mapped,
                     fallbackIndex = previousIdx,
                     targetTitle = previousTitle,
                 )
+                currentChapterIdx = resolvedOnline.index
+                initialEmittedPos = null
                 currentPageInChapter = 0
+                if (pendingSyncAnchorRemoteIndex != null && !pendingSyncAnchorRemoteTitle.isNullOrBlank()) {
+                    val anchorMatch = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
+                        chapters = mapped,
+                        fallbackIndex = (pendingSyncAnchorRemoteIndex - androidIndexOffset).coerceAtLeast(0),
+                        targetTitle = pendingSyncAnchorRemoteTitle,
+                    )
+                    if (anchorMatch.matchedByTitle) {
+                        onSyncAnchorCalibrated(pendingSyncAnchorRemoteIndex, anchorMatch.index, pendingSyncAnchorRemoteTitle)
+                    }
+                }
             } else {
                 onlineChapters = emptyList()
                 val errBody = onlineError ?: "未能拉取在线目录"
@@ -315,8 +331,19 @@ fun TxtReaderScreen(
         if (hit != null) {
             fullText = hit.fullText
             parseResult = hit.parseResult
+            if (pendingSyncAnchorRemoteIndex != null && !pendingSyncAnchorRemoteTitle.isNullOrBlank()) {
+                val anchorMatch = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
+                    chapters = hit.parseResult.chapters,
+                    fallbackIndex = (pendingSyncAnchorRemoteIndex - androidIndexOffset).coerceAtLeast(0),
+                    targetTitle = pendingSyncAnchorRemoteTitle,
+                )
+                if (anchorMatch.matchedByTitle) {
+                    onSyncAnchorCalibrated(pendingSyncAnchorRemoteIndex, anchorMatch.index, pendingSyncAnchorRemoteTitle)
+                }
+            }
             currentChapterIdx = if (!initialAnchorResolved) {
                 initialAnchorResolved = true
+                initialEmittedPos = null
                 ChapterTitleMatcher.resolveChapterIndex(
                     chapters = hit.parseResult.chapters,
                     fallbackIndex = book.durChapterIndex,
@@ -338,11 +365,22 @@ fun TxtReaderScreen(
         fullText = loaded.fullText
         parseResult = loaded.parseResult
         initialAnchorResolved = true
+        initialEmittedPos = null
         currentChapterIdx = ChapterTitleMatcher.resolveChapterIndex(
             chapters = loaded.parseResult.chapters,
             fallbackIndex = book.durChapterIndex,
             targetTitle = book.durChapterTitle,
         )
+        if (pendingSyncAnchorRemoteIndex != null && !pendingSyncAnchorRemoteTitle.isNullOrBlank()) {
+            val anchorMatch = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
+                chapters = loaded.parseResult.chapters,
+                fallbackIndex = (pendingSyncAnchorRemoteIndex - androidIndexOffset).coerceAtLeast(0),
+                targetTitle = pendingSyncAnchorRemoteTitle,
+            )
+            if (anchorMatch.matchedByTitle) {
+                onSyncAnchorCalibrated(pendingSyncAnchorRemoteIndex, anchorMatch.index, pendingSyncAnchorRemoteTitle)
+            }
+        }
         isLoadingBook = false
     }
 
@@ -416,16 +454,28 @@ fun TxtReaderScreen(
                 tocRefreshNonce++
                 return@LaunchedEffect
             }
-            val syncedIdx = ChapterTitleMatcher.resolveChapterIndex(
+            val syncedMatch = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
                 chapters = chapters,
                 fallbackIndex = book.durChapterIndex,
                 targetTitle = book.durChapterTitle,
             )
+            val syncedIdx = syncedMatch.index
+            if (pendingSyncAnchorRemoteIndex != null && !pendingSyncAnchorRemoteTitle.isNullOrBlank()) {
+                val anchorMatch = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
+                    chapters = chapters,
+                    fallbackIndex = (pendingSyncAnchorRemoteIndex - androidIndexOffset).coerceAtLeast(0),
+                    targetTitle = pendingSyncAnchorRemoteTitle,
+                )
+                if (anchorMatch.matchedByTitle) {
+                    onSyncAnchorCalibrated(pendingSyncAnchorRemoteIndex, anchorMatch.index, pendingSyncAnchorRemoteTitle)
+                }
+            }
             if (syncedIdx != currentChapterIdx || book.durChapterPos != (targetCharOffsetOnLoad ?: -1)) {
                 currentChapterIdx = syncedIdx
                 targetCharOffsetOnLoad = book.durChapterPos
                 jumpToLastPageOnChapterChange = false
-                initialEmittedPos = syncedIdx to book.durChapterPos
+                // Reset to null so pagination snapping to page.startCharOffset never triggers a false userMoved!
+                initialEmittedPos = null
             }
         }
     }
