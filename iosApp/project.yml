@@ -57,6 +57,10 @@ targets:
           - "UIKit"
           - "-framework"
           - "UniformTypeIdentifiers"
+          - "-framework"
+          - "AVFoundation"
+          - "-framework"
+          - "MediaPlayer"
     dependencies:
       - framework: ../shared/build/bin/iosArm64/releaseFramework/ComposeApp.framework
         embed: false

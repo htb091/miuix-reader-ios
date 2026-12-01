@@ -84,6 +84,7 @@ import io.miuixreader.engine.sync.ChapterTitleMatcher
 import io.miuixreader.engine.sync.SingleSyncResult
 import io.miuixreader.engine.sync.WebDavSyncEngine
 import io.miuixreader.engine.sync.toWebDavConfig
+import io.miuixreader.engine.tts.MultiTtsEngine
 import io.miuixreader.model.BookChapter
 import io.miuixreader.model.BookFormat
 import io.miuixreader.model.LegadoBook
@@ -111,6 +112,7 @@ import io.miuixreader.ui.screens.DiscoverScreen
 import io.miuixreader.ui.screens.PdfReaderScreen
 import io.miuixreader.ui.screens.SettingsScreen
 import io.miuixreader.ui.screens.StatsScreen
+import io.miuixreader.ui.screens.TtsManagerScreen
 import io.miuixreader.ui.screens.TxtReaderScreen
 import io.miuixreader.ui.theme.MiuixReaderTheme
 import io.miuixreader.ui.theme.ReaderSettings
@@ -379,7 +381,12 @@ fun MiuixReaderApp() {
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var showBookSourceManagerPage by remember { mutableStateOf(false) }
+    var showTtsManagerPage by remember { mutableStateOf(false) }
     var showLaunchSplash by remember { mutableStateOf(true) }
+    var ttsConfig by remember { mutableStateOf(MultiTtsEngine.loadConfig()) }
+    var importedTtsSpeakers by remember { mutableStateOf(MultiTtsEngine.loadImportedSpeakers()) }
+    var systemTtsSpeakers by remember { mutableStateOf(MultiTtsEngine.loadSystemSpeakers()) }
+    var ttsReplaceRules by remember { mutableStateOf(MultiTtsEngine.loadReplaceRules()) }
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var webDavStatusSummary by remember { mutableStateOf<String?>(null) }
     var isWebDavSyncing by remember { mutableStateOf(false) }
@@ -1732,6 +1739,22 @@ fun MiuixReaderApp() {
                                         onOpenBookSourceManager = {
                                             showBookSourceManagerPage = true
                                         },
+                                        ttsSummary = run {
+                                            val active = MultiTtsEngine.resolveSpeaker(
+                                                ttsConfig.narratorSpeakerId,
+                                                importedTtsSpeakers,
+                                                systemTtsSpeakers,
+                                            )
+                                            if (importedTtsSpeakers.isEmpty()) {
+                                                "旁白：${active.name} · 支持导入 MultiTTS 配置"
+                                            } else {
+                                                "已导入 ${importedTtsSpeakers.size} 个音色 · 当前：${active.name}"
+                                            }
+                                        },
+                                        onOpenTtsManager = {
+                                            systemTtsSpeakers = MultiTtsEngine.loadSystemSpeakers()
+                                            showTtsManagerPage = true
+                                        },
                                         onAndroidBackupRestored = { payload, includeOnline ->
                                             applyAndroidBackup(payload, includeOnlineBooks = includeOnline)
                                         },
@@ -2026,6 +2049,18 @@ fun MiuixReaderApp() {
                                                 remoteTitle = matchedTitle,
                                             )
                                         },
+                                        ttsConfig = ttsConfig,
+                                        importedTtsSpeakers = importedTtsSpeakers,
+                                        systemTtsSpeakers = systemTtsSpeakers,
+                                        ttsReplaceRules = ttsReplaceRules,
+                                        onUpdateTtsConfig = { nextTts ->
+                                            ttsConfig = nextTts
+                                            MultiTtsEngine.saveConfig(nextTts)
+                                        },
+                                        onOpenTtsManager = {
+                                            systemTtsSpeakers = MultiTtsEngine.loadSystemSpeakers()
+                                            showTtsManagerPage = true
+                                        },
                                         onSwitchOnlineSource = { hit ->
                                             val oldOffset = syncAnchors[presentedBook.id]?.indexOffset ?: 0
                                             val wireIdx = (presentedBook.durChapterIndex + oldOffset).coerceAtLeast(0)
@@ -2294,6 +2329,38 @@ fun MiuixReaderApp() {
                                 }
                             }
                         }
+                    }
+
+                    // Full-screen MultiTTS Manager Overlay (accessible seamlessly from both Settings & Reader!)
+                    AnimatedVisibility(
+                        visible = showTtsManagerPage,
+                        enter = slideInHorizontally(tween(320, easing = HyperOsMotion.EaseOutQuint)) { it } +
+                            fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)),
+                        exit = slideOutHorizontally(tween(280, easing = HyperOsMotion.EaseOutQuint)) { it } +
+                            fadeOut(tween(180)),
+                        modifier = Modifier.fillMaxSize(),
+                    ) {
+                        TtsManagerScreen(
+                            ttsConfig = ttsConfig,
+                            importedSpeakers = importedTtsSpeakers,
+                            systemSpeakers = systemTtsSpeakers,
+                            replaceRules = ttsReplaceRules,
+                            readerSettings = settings,
+                            isLandscape16x9 = isLandscape16x9,
+                            onUpdateConfig = { next ->
+                                ttsConfig = next
+                                MultiTtsEngine.saveConfig(next)
+                            },
+                            onUpdateImportedSpeakers = { next ->
+                                importedTtsSpeakers = next
+                                MultiTtsEngine.saveImportedSpeakers(next)
+                            },
+                            onUpdateReplaceRules = { next ->
+                                ttsReplaceRules = next
+                                MultiTtsEngine.saveReplaceRules(next)
+                            },
+                            onBack = { showTtsManagerPage = false },
+                        )
                     }
 
                     // Item 5: Folio Branded Animated Launch Splash Overlay

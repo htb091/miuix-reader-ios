@@ -54,6 +54,7 @@ expect object PlatformBridge {
     fun renderPdfCoverThumbnail(filePath: String, maxWidthPx: Int = 300): ByteArray?
     fun inspectPdfDocument(filePath: String): PdfDocumentInfo?
     fun pickTextDocument(onPicked: (String?) -> Unit)
+    fun pickBinaryDocument(onPicked: (fileName: String?, bytes: ByteArray?) -> Unit)
     fun pickCoverImage(onPicked: (ByteArray?) -> Unit)
     fun saveAppDataFile(relativePath: String, content: String): Boolean
     fun readAppDataFile(relativePath: String): String?
@@ -61,6 +62,34 @@ expect object PlatformBridge {
     fun readAppDataBytes(relativePath: String): ByteArray?
     fun deleteAppDataFile(relativePath: String): Boolean
     fun setAppBackgroundListener(listener: (() -> Unit)?)
+    fun listSystemTtsVoicesJson(): String
+    fun ttsSpeakSystem(
+        text: String,
+        voiceId: String,
+        rate: Float,
+        pitch: Float,
+        volume: Float,
+        onDone: (Boolean) -> Unit,
+    )
+    fun ttsPlayAudioBytes(
+        audioBytes: ByteArray,
+        rate: Float,
+        volume: Float,
+        onDone: (Boolean) -> Unit,
+    )
+    fun ttsPause()
+    fun ttsResume()
+    fun ttsStop()
+    fun ttsUpdateNowPlaying(title: String, subtitle: String, isPlaying: Boolean)
+    fun setTtsRemoteCommandListener(listener: ((String) -> Unit)?)
+    fun httpRequestBytes(
+        method: String,
+        urlString: String,
+        headers: Map<String, String> = emptyMap(),
+        body: String? = null,
+        timeoutSeconds: Double = 15.0,
+        onResult: (WebDavHttpResponse) -> Unit,
+    )
     fun httpGetBytes(
         urlString: String,
         headers: Map<String, String> = emptyMap(),

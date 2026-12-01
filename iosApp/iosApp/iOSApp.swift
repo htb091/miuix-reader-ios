@@ -6,6 +6,7 @@ import ComposeApp
 struct MiuixReaderIOSApp: App {
     init() {
         LegadoJsRuntime.install()
+        FolioTtsRuntime.install()
     }
 
     var body: some Scene {

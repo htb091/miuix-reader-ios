@@ -332,4 +332,36 @@ object MiuixReaderIcons {
             }
         }
     }
+
+    val Headphones: ImageVector by lazy {
+        strokeIcon("Headphones") {
+            path(
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round,
+            ) {
+                moveTo(4f, 13.5f)
+                verticalLineTo(12f)
+                arcTo(8f, 8f, 0f, false, true, 20f, 12f)
+                verticalLineTo(13.5f)
+                moveTo(4f, 14f)
+                horizontalLineTo(6.2f)
+                curveTo(7.2f, 14f, 8f, 14.8f, 8f, 15.8f)
+                verticalLineTo(18.2f)
+                curveTo(8f, 19.2f, 7.2f, 20f, 6.2f, 20f)
+                horizontalLineTo(5.2f)
+                curveTo(4.5f, 20f, 4f, 19.5f, 4f, 18.8f)
+                close()
+                moveTo(20f, 14f)
+                horizontalLineTo(17.8f)
+                curveTo(16.8f, 14f, 16f, 14.8f, 16f, 15.8f)
+                verticalLineTo(18.2f)
+                curveTo(16f, 19.2f, 16.8f, 20f, 17.8f, 20f)
+                horizontalLineTo(18.8f)
+                curveTo(19.5f, 20f, 20f, 19.5f, 20f, 18.8f)
+                close()
+            }
+        }
+    }
 }

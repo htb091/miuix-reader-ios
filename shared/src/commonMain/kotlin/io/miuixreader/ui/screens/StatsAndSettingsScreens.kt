@@ -704,6 +704,8 @@ fun SettingsScreen(
     onUpdateSettings: (ReaderSettings) -> Unit,
     onSyncWebDavBooks: (Set<String>?) -> Unit,
     onOpenBookSourceManager: () -> Unit = {},
+    ttsSummary: String = "MultiTTS 语音包、双角色分轨与系统离线音色",
+    onOpenTtsManager: () -> Unit = {},
     onAndroidBackupRestored: (BackupRestorePayload, Boolean) -> String,
     onNavigateToBookshelf: () -> Unit,
     onRemoteBookDownloaded: (ImportedBookFile) -> Unit,
@@ -773,6 +775,14 @@ fun SettingsScreen(
                                 showMotionSheet = true
                             },
                         )
+                        ArrowPreference(
+                            title = "语音朗读 (MultiTTS)",
+                            summary = ttsSummary,
+                            onClick = {
+                                PlatformBridge.hapticLight()
+                                onOpenTtsManager()
+                            },
+                        )
                         MiuixGlassDropdownPreference(
                             title = "默认阅读主题",
                             summary = settings.palette.displayName,
@@ -831,14 +841,14 @@ fun SettingsScreen(
                         )
                         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                             Text(
-                                text = "Folio · iOS 16 (v2.0.2)",
+                                text = "Folio · iOS 16 (v2.1.0)",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MiuixTheme.colorScheme.onSurface,
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "支持 TXT / EPUB / PDFKit 与 Legado 书源、WebDAV 互通及图形化统计。",
+                                text = "支持 TXT / EPUB / PDFKit、Legado 书源、MultiTTS 听书与 WebDAV 互通。",
                                 fontSize = 12.sp,
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                             )

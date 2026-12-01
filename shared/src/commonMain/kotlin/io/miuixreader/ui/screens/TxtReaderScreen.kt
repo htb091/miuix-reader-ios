@@ -51,6 +51,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -97,6 +98,11 @@ import io.miuixreader.engine.source.BookSourceEngine
 import io.miuixreader.engine.sync.BookFilenameParser
 import io.miuixreader.engine.sync.ChapterTitleMatcher
 import io.miuixreader.engine.txt.LegadoTxtTocEngine
+import io.miuixreader.engine.tts.MultiTtsConfig
+import io.miuixreader.engine.tts.MultiTtsEngine
+import io.miuixreader.engine.tts.TtsReplaceRule
+import io.miuixreader.engine.tts.TtsSpeaker
+import io.miuixreader.engine.tts.TtsUtterance
 import io.miuixreader.model.BookChapter
 import io.miuixreader.model.BookFormat
 import io.miuixreader.model.LegadoBookSource
@@ -115,6 +121,7 @@ import io.miuixreader.ui.miuix.hyperOsPressScale
 import io.miuixreader.ui.miuix.miuixSoftGlowSurface
 import io.miuixreader.ui.theme.ReaderSettings
 import io.miuixreader.ui.theme.ReadingPalette
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -163,6 +170,12 @@ fun TxtReaderScreen(
     pendingSyncAnchorRemoteIndex: Int? = null,
     pendingSyncAnchorRemoteTitle: String? = null,
     onSyncAnchorCalibrated: (remoteIndex: Int, resolvedLocalIndex: Int, matchedTitle: String) -> Unit = { _, _, _ -> },
+    ttsConfig: MultiTtsConfig = MultiTtsConfig(),
+    importedTtsSpeakers: List<TtsSpeaker> = emptyList(),
+    systemTtsSpeakers: List<TtsSpeaker> = emptyList(),
+    ttsReplaceRules: List<TtsReplaceRule> = emptyList(),
+    onUpdateTtsConfig: (MultiTtsConfig) -> Unit = {},
+    onOpenTtsManager: () -> Unit = {},
     onSwitchOnlineSource: (OnlineSearchBook) -> Unit = {},
     onUpdateSettings: (ReaderSettings) -> Unit,
     onProgressChanged: (chapterIndex: Int, charOffset: Int, chapterTitle: String, totalChapters: Int, userMoved: Boolean) -> Unit,
@@ -485,12 +498,268 @@ fun TxtReaderScreen(
     var showSearchSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
     var showSwitchSourceSheet by remember { mutableStateOf(false) }
+    var showTtsSheet by remember { mutableStateOf(false) }
     var switchSourceSearching by remember { mutableStateOf(false) }
     var switchSourceCandidates by remember(book.id) { mutableStateOf<List<OnlineSearchBook>>(emptyList()) }
     var switchSourceHint by remember(book.id) { mutableStateOf<String?>(null) }
     var switchSourceJob by remember { mutableStateOf<Job?>(null) }
     var autoPageRunning by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+
+    // MultiTTS Live Playback State
+    var ttsActive by remember(book.id) { mutableStateOf(false) }
+    var ttsPaused by remember(book.id) { mutableStateOf(false) }
+    var ttsUtterances by remember(book.id) { mutableStateOf<List<TtsUtterance>>(emptyList()) }
+    var ttsUtteranceIdx by remember(book.id) { mutableIntStateOf(0) }
+    var ttsCurrentRoleLabel by remember(book.id) { mutableStateOf("旁白") }
+    var ttsCurrentSpeakerName by remember(book.id) { mutableStateOf("") }
+    var ttsErrorText by remember(book.id) { mutableStateOf<String?>(null) }
+    var ttsSleepEndTimeMs by remember(book.id) { mutableStateOf(0L) }
+    var ttsSleepAfterChapter by remember(book.id) { mutableStateOf(false) }
+    var ttsSleepRemainingMin by remember(book.id) { mutableIntStateOf(0) }
+    var ttsRestartNonce by remember(book.id) { mutableIntStateOf(0) }
+    var ttsCurrentPageStartChar by remember(book.id) { mutableIntStateOf(0) }
+
+    val activeNarratorSpeaker = remember(ttsConfig.narratorSpeakerId, importedTtsSpeakers, systemTtsSpeakers) {
+        MultiTtsEngine.resolveSpeaker(ttsConfig.narratorSpeakerId, importedTtsSpeakers, systemTtsSpeakers)
+    }
+    val activeDialogueSpeaker = remember(ttsConfig.dialogueSpeakerId, importedTtsSpeakers, systemTtsSpeakers, activeNarratorSpeaker) {
+        if (ttsConfig.dialogueSpeakerId.isBlank()) activeNarratorSpeaker
+        else MultiTtsEngine.resolveSpeaker(ttsConfig.dialogueSpeakerId, importedTtsSpeakers, systemTtsSpeakers)
+    }
+
+    fun stopTtsPlayback() {
+        ttsActive = false
+        ttsPaused = false
+        ttsErrorText = null
+        ttsSleepEndTimeMs = 0L
+        ttsSleepAfterChapter = false
+        ttsSleepRemainingMin = 0
+        PlatformBridge.ttsStop()
+        PlatformBridge.ttsUpdateNowPlaying("", "", false)
+    }
+
+    fun startTtsFromCurrentPage() {
+        autoPageRunning = false
+        ttsErrorText = null
+        ttsPaused = false
+        ttsUtteranceIdx = 0
+        ttsActive = true
+        ttsRestartNonce++
+    }
+
+    DisposableEffect(book.id) {
+        PlatformBridge.setTtsRemoteCommandListener { cmd ->
+            when (cmd) {
+                "play" -> if (ttsActive && ttsPaused) {
+                    ttsPaused = false
+                    PlatformBridge.ttsResume()
+                    PlatformBridge.ttsUpdateNowPlaying(book.name, chapters.getOrNull(currentChapterIdx)?.title.orEmpty(), true)
+                }
+                "pause" -> if (ttsActive && !ttsPaused) {
+                    ttsPaused = true
+                    PlatformBridge.ttsPause()
+                    PlatformBridge.ttsUpdateNowPlaying(book.name, chapters.getOrNull(currentChapterIdx)?.title.orEmpty(), false)
+                }
+                "toggle" -> if (ttsActive) {
+                    ttsPaused = !ttsPaused
+                    if (ttsPaused) PlatformBridge.ttsPause() else PlatformBridge.ttsResume()
+                    PlatformBridge.ttsUpdateNowPlaying(book.name, chapters.getOrNull(currentChapterIdx)?.title.orEmpty(), !ttsPaused)
+                }
+                "next" -> if (ttsActive) {
+                    if (ttsUtteranceIdx + 1 < ttsUtterances.size) {
+                        ttsUtteranceIdx++
+                        ttsRestartNonce++
+                    } else if (currentChapterIdx < chapters.lastIndex) {
+                        currentChapterIdx++
+                        currentPageInChapter = 0
+                        ttsUtteranceIdx = 0
+                        ttsCurrentPageStartChar = 0
+                        ttsRestartNonce++
+                    }
+                }
+                "prev" -> if (ttsActive) {
+                    if (ttsUtteranceIdx > 0) {
+                        ttsUtteranceIdx--
+                        ttsRestartNonce++
+                    } else if (currentChapterIdx > 0) {
+                        currentChapterIdx--
+                        currentPageInChapter = 0
+                        ttsUtteranceIdx = 0
+                        ttsCurrentPageStartChar = 0
+                        ttsRestartNonce++
+                    }
+                }
+            }
+        }
+        onDispose {
+            PlatformBridge.setTtsRemoteCommandListener(null)
+            PlatformBridge.ttsStop()
+            PlatformBridge.ttsUpdateNowPlaying("", "", false)
+        }
+    }
+
+    LaunchedEffect(ttsActive, ttsSleepEndTimeMs) {
+        if (!ttsActive || ttsSleepEndTimeMs <= 0L) {
+            ttsSleepRemainingMin = 0
+            return@LaunchedEffect
+        }
+        while (ttsActive && ttsSleepEndTimeMs > 0L) {
+            val leftMs = ttsSleepEndTimeMs - PlatformBridge.currentTimeMillis()
+            if (leftMs <= 0L) {
+                stopTtsPlayback()
+                break
+            }
+            ttsSleepRemainingMin = ((leftMs + 59_999L) / 60_000L).toInt().coerceAtLeast(1)
+            delay(1000L)
+        }
+    }
+
+    LaunchedEffect(
+        ttsActive,
+        currentChapterIdx,
+        onlineContentVersion,
+        ttsRestartNonce,
+        ttsConfig.narratorSpeakerId,
+        ttsConfig.dialogueSpeakerId,
+        ttsConfig.enableDualRole,
+        ttsConfig.globalSpeed,
+        ttsConfig.globalPitch,
+        ttsConfig.baiduApiKey,
+        ttsConfig.customGatewayUrl,
+    ) {
+        if (!ttsActive || isLoadingBook) return@LaunchedEffect
+        val ch = chapters.getOrNull(currentChapterIdx) ?: return@LaunchedEffect
+        val chapterBody = if (isOnlineMode) {
+            onlineChapterTexts[currentChapterIdx]
+        } else {
+            LegadoTxtTocEngine.sliceChapterText(fullText, ch)
+        }
+        if (chapterBody.isNullOrBlank()) {
+            ttsCurrentSpeakerName = "等待本章正文加载…"
+            return@LaunchedEffect
+        }
+
+        val list = MultiTtsEngine.splitChapterIntoUtterances(
+            chapterText = chapterBody,
+            dualRoleEnabled = ttsConfig.enableDualRole,
+            replaceRules = ttsReplaceRules,
+        )
+        ttsUtterances = list
+        if (list.isEmpty()) {
+            if (currentChapterIdx < chapters.lastIndex) {
+                currentChapterIdx++
+                currentPageInChapter = 0
+                ttsUtteranceIdx = 0
+            } else {
+                stopTtsPlayback()
+            }
+            return@LaunchedEffect
+        }
+
+        var idx = if (ttsUtteranceIdx in list.indices) {
+            ttsUtteranceIdx
+        } else {
+            0
+        }
+        if (idx == 0 && ttsCurrentPageStartChar > 0) {
+            val found = list.indexOfFirst { it.charOffsetInChapter >= ttsCurrentPageStartChar }
+            if (found > 0) idx = found
+        }
+
+        var prefetchedIdx = -1
+        var prefetchedJob: Deferred<Result<ByteArray>>? = null
+
+        try {
+            while (ttsActive && idx < list.size) {
+                while (ttsPaused && ttsActive) {
+                    delay(120L)
+                }
+                if (!ttsActive) break
+
+                val utt = list[idx]
+                ttsUtteranceIdx = idx
+                val useDialogue = ttsConfig.enableDualRole && utt.isDialogue
+                val sp = if (useDialogue) activeDialogueSpeaker else activeNarratorSpeaker
+                ttsCurrentRoleLabel = if (useDialogue) "对话" else "旁白"
+                ttsCurrentSpeakerName = sp.name
+                ttsErrorText = null
+
+                targetCharOffsetOnLoad = utt.charOffsetInChapter
+                PlatformBridge.ttsUpdateNowPlaying(
+                    title = book.name,
+                    subtitle = "${ch.title} · ${sp.name}",
+                    isPlaying = !ttsPaused,
+                )
+
+                val nextIdx = idx + 1
+                var nextJobForLater: Deferred<Result<ByteArray>>? = null
+                if (nextIdx < list.size) {
+                    val nextUtt = list[nextIdx]
+                    val nextSp = if (ttsConfig.enableDualRole && nextUtt.isDialogue) activeDialogueSpeaker else activeNarratorSpeaker
+                    if (!nextSp.isSystemVoice) {
+                        nextJobForLater = async(Dispatchers.Default) {
+                            MultiTtsEngine.synthesizeAudioBytes(nextUtt.text, nextSp, ttsConfig)
+                        }
+                    }
+                }
+
+                val ok = if (sp.isSystemVoice) {
+                    MultiTtsEngine.speakSystemSuspend(utt.text, sp, ttsConfig)
+                } else {
+                    val synthRes = if (prefetchedIdx == idx && prefetchedJob != null) {
+                        prefetchedJob.await()
+                    } else {
+                        MultiTtsEngine.synthesizeAudioBytes(utt.text, sp, ttsConfig)
+                    }
+                    synthRes.fold(
+                        onSuccess = { bytes ->
+                            MultiTtsEngine.playAudioBytesSuspend(
+                                bytes = bytes,
+                                rate = 1.0f,
+                                volume = ttsConfig.globalVolume,
+                            )
+                        },
+                        onFailure = { err ->
+                            ttsErrorText = err.message ?: "语音合成失败"
+                            ttsPaused = true
+                            PlatformBridge.ttsUpdateNowPlaying(book.name, "语音合成已暂停", false)
+                            false
+                        },
+                    )
+                }
+
+                prefetchedIdx = nextIdx
+                prefetchedJob = nextJobForLater
+
+                if (!ttsActive) break
+                if (ttsPaused) continue
+                if (!ok) {
+                    delay(120L)
+                    continue
+                }
+                if (ttsConfig.sentencePauseMs > 0) {
+                    delay(ttsConfig.sentencePauseMs.toLong())
+                }
+                idx++
+            }
+
+            if (ttsActive && idx >= list.size) {
+                if (ttsSleepAfterChapter) {
+                    stopTtsPlayback()
+                } else if (currentChapterIdx < chapters.lastIndex) {
+                    ttsUtteranceIdx = 0
+                    ttsCurrentPageStartChar = 0
+                    currentChapterIdx++
+                    currentPageInChapter = 0
+                } else {
+                    stopTtsPlayback()
+                }
+            }
+        } finally {
+            prefetchedJob?.cancel()
+        }
+    }
 
     val coroutineScope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -629,7 +898,7 @@ fun TxtReaderScreen(
                 if (currentChapterIdx < chapters.lastIndex) getChapterPages(currentChapterIdx + 1).firstOrNull() else null
             }
 
-            LaunchedEffect(currentChapterIdx, currentPages) {
+            LaunchedEffect(currentChapterIdx, currentPages, targetCharOffsetOnLoad) {
                 currentChapterPageCount = currentPages.size.coerceAtLeast(1)
                 if (currentPages.isEmpty()) return@LaunchedEffect
                 when {
@@ -677,6 +946,7 @@ fun TxtReaderScreen(
             }
 
             LaunchedEffect(isLoadingBook, currentChapterIdx, safePageIdx, currentPage?.startCharOffset, chapters.size, currentOnlineFailure) {
+                currentPage?.startCharOffset?.let { ttsCurrentPageStartChar = it }
                 // Never emit/sync progress while chapter failed to load so Android never receives corrupted progress!
                 if (!isLoadingBook && currentOnlineFailure == null && chapters.isNotEmpty() && currentPage != null) {
                     val chTitle = chapters.getOrNull(currentChapterIdx)?.title ?: ""
@@ -1532,7 +1802,7 @@ fun TxtReaderScreen(
 
         // Clean 4-Icon Bottom Floating HUD Bar with Toggleable Book/Chapter Progress Slider & Equal-Height Chapter Buttons
         AnimatedVisibility(
-            visible = showHud && !showTocSheet && !showSettingsSheet && !showSearchSheet && !showSwitchSourceSheet,
+            visible = showHud && !showTocSheet && !showSettingsSheet && !showSearchSheet && !showSwitchSourceSheet && !showTtsSheet,
             enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
                 slideInVertically(tween(280, easing = HyperOsMotion.EaseOutQuint)) { it / 2 },
             exit = fadeOut(tween(160)) +
@@ -1718,13 +1988,29 @@ fun TxtReaderScreen(
                     ) { showTocSheet = true }
 
                     ReaderIconCircleButton(
+                        icon = MiuixReaderIcons.Headphones,
+                        contentDescription = "语音朗读",
+                        highlighted = ttsActive,
+                        tint = if (ttsActive) MiuixTheme.colorScheme.primary else hudText,
+                    ) {
+                        if (!ttsActive) {
+                            startTtsFromCurrentPage()
+                        }
+                        showHud = false
+                        showTtsSheet = true
+                    }
+
+                    ReaderIconCircleButton(
                         icon = if (autoPageRunning) MiuixReaderIcons.AutoPause else MiuixReaderIcons.AutoPlay,
                         contentDescription = "自动翻页",
                         highlighted = autoPageRunning,
                         tint = if (autoPageRunning) MiuixTheme.colorScheme.primary else hudText,
                     ) {
                         autoPageRunning = !autoPageRunning
-                        if (autoPageRunning) showHud = false
+                        if (autoPageRunning) {
+                            if (ttsActive) stopTtsPlayback()
+                            showHud = false
+                        }
                     }
 
                     ReaderIconCircleButton(
@@ -2625,6 +2911,427 @@ fun TxtReaderScreen(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Compact Floating Miuix Glass MultiTTS Pill when listening with HUD hidden
+        AnimatedVisibility(
+            visible = ttsActive && !showHud && !showTtsSheet && !showTocSheet && !showSettingsSheet && !showSearchSheet && !showSwitchSourceSheet,
+            enter = fadeIn(tween(220, easing = HyperOsMotion.EaseOutQuint)) +
+                slideInVertically(tween(260, easing = HyperOsMotion.EaseOutQuint)) { it / 2 },
+            exit = fadeOut(tween(150)) +
+                slideOutVertically(tween(180)) { it / 2 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 16.dp, vertical = 18.dp),
+        ) {
+            val pillText = if (palette.isDark) Color(0xFFF2F2F7) else Color(0xFF1C1C1E)
+            val pillBg = if (palette.isDark) Color(0xFF24262E) else Color(0xFFFAFAFC)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .hyperOsPressScale(pressedScale = 0.97f, hapticOnTap = true) { showTtsSheet = true }
+                    .miuixSoftGlowSurface(
+                        backdrop = activeHudBackdrop,
+                        shape = RoundedCornerShape(24.dp),
+                        isDark = palette.isDark,
+                        tintColor = pillBg,
+                        blurEnabled = settings.enableSoftGlowBlur,
+                        elevation = 12.dp,
+                        highlightSize = GlassHighlightSize.MIDDLE,
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(
+                            if (ttsCurrentRoleLabel == "对话") Color(0xFF8B5CF6).copy(alpha = 0.18f)
+                            else MiuixTheme.colorScheme.primary.copy(alpha = 0.16f),
+                        )
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                ) {
+                    Text(
+                        text = ttsCurrentRoleLabel,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (ttsCurrentRoleLabel == "对话") Color(0xFF8B5CF6) else MiuixTheme.colorScheme.primary,
+                    )
+                }
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = ttsCurrentSpeakerName.ifBlank { activeNarratorSpeaker.name },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = pillText,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = when {
+                            !ttsErrorText.isNullOrBlank() -> "合成暂停 · 点击查看"
+                            ttsPaused -> "已暂停 · 点击展开控制"
+                            ttsSleepAfterChapter -> "读完本章自动停止"
+                            ttsSleepRemainingMin > 0 -> "定时 ${ttsSleepRemainingMin} 分钟后停止"
+                            else -> "正在朗读 (${ttsUtteranceIdx + 1}/${ttsUtterances.size.coerceAtLeast(1)})"
+                        },
+                        fontSize = 10.sp,
+                        color = if (!ttsErrorText.isNullOrBlank()) Color(0xFFEF4444) else pillText.copy(alpha = 0.65f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                ReaderIconCircleButton(
+                    icon = if (ttsPaused) MiuixReaderIcons.AutoPlay else MiuixReaderIcons.AutoPause,
+                    contentDescription = if (ttsPaused) "继续朗读" else "暂停朗读",
+                    tint = MiuixTheme.colorScheme.primary,
+                    highlighted = true,
+                    size = 34.dp,
+                    iconSize = 16.dp,
+                ) {
+                    ttsPaused = !ttsPaused
+                    if (ttsPaused) {
+                        PlatformBridge.ttsPause()
+                    } else {
+                        if (!ttsErrorText.isNullOrBlank()) {
+                            ttsErrorText = null
+                            ttsRestartNonce++
+                        } else {
+                            PlatformBridge.ttsResume()
+                        }
+                    }
+                    PlatformBridge.ttsUpdateNowPlaying(book.name, chapters.getOrNull(currentChapterIdx)?.title.orEmpty(), !ttsPaused)
+                }
+
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pillText.copy(alpha = 0.10f))
+                        .hyperOsPressScale(pressedScale = 0.90f, hapticOnTap = true) {
+                            stopTtsPlayback()
+                        }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = "退出",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = pillText.copy(alpha = 0.85f),
+                    )
+                }
+            }
+        }
+
+        // Full MultiTTS Listening Control Sheet (Play/Pause/Prev/Next + Speed + Dual-Role + Sleep Timer + Manager Shortcut)
+        OverlayBottomSheet(
+            show = showTtsSheet,
+            title = "语音朗读 · MultiTTS",
+            insideMargin = DpSize(16.dp, 0.dp),
+            defaultWindowInsetsPadding = false,
+            onDismissRequest = { showTtsSheet = false },
+        ) {
+            val curUtterance = ttsUtterances.getOrNull(ttsUtteranceIdx)
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = navBarBottomDp + 24.dp),
+            ) {
+                // Current spoken sentence & active role card
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(12.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(
+                                            if (ttsCurrentRoleLabel == "对话") Color(0xFF8B5CF6).copy(alpha = 0.18f)
+                                            else MiuixTheme.colorScheme.primary.copy(alpha = 0.15f),
+                                        )
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = ttsCurrentRoleLabel,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (ttsCurrentRoleLabel == "对话") Color(0xFF8B5CF6) else MiuixTheme.colorScheme.primary,
+                                    )
+                                }
+                                Text(
+                                    text = ttsCurrentSpeakerName.ifBlank { activeNarratorSpeaker.name },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            Text(
+                                text = "${ttsUtteranceIdx + 1}/${ttsUtterances.size.coerceAtLeast(1)} 句",
+                                fontSize = 11.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
+                        }
+                        if (!ttsErrorText.isNullOrBlank()) {
+                            Text(
+                                text = ttsErrorText!!,
+                                fontSize = 12.sp,
+                                color = Color(0xFFEF4444),
+                            )
+                        } else if (curUtterance != null) {
+                            Text(
+                                text = curUtterance.text,
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+
+                // Transport controls: Prev / Play-Pause / Next / Stop
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MiuixTheme.colorScheme.surfaceContainer)
+                            .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                if (ttsUtteranceIdx > 0) {
+                                    ttsUtteranceIdx--
+                                    ttsPaused = false
+                                    ttsRestartNonce++
+                                } else if (currentChapterIdx > 0) {
+                                    currentChapterIdx--
+                                    currentPageInChapter = 0
+                                    ttsUtteranceIdx = 0
+                                    ttsCurrentPageStartChar = 0
+                                    ttsPaused = false
+                                    ttsRestartNonce++
+                                }
+                            }
+                            .padding(vertical = 11.dp),
+                    ) {
+                        Text("上一句", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MiuixTheme.colorScheme.onSurface)
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MiuixTheme.colorScheme.primary)
+                            .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                if (!ttsActive) {
+                                    startTtsFromCurrentPage()
+                                } else {
+                                    ttsPaused = !ttsPaused
+                                    if (ttsPaused) {
+                                        PlatformBridge.ttsPause()
+                                    } else {
+                                        if (!ttsErrorText.isNullOrBlank()) {
+                                            ttsErrorText = null
+                                            ttsRestartNonce++
+                                        } else {
+                                            PlatformBridge.ttsResume()
+                                        }
+                                    }
+                                    PlatformBridge.ttsUpdateNowPlaying(book.name, chapters.getOrNull(currentChapterIdx)?.title.orEmpty(), !ttsPaused)
+                                }
+                            }
+                            .padding(vertical = 11.dp),
+                    ) {
+                        Text(
+                            text = if (!ttsActive || ttsPaused) "开始 / 继续" else "暂停朗读",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MiuixTheme.colorScheme.onPrimary,
+                        )
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MiuixTheme.colorScheme.surfaceContainer)
+                            .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                if (ttsUtteranceIdx + 1 < ttsUtterances.size) {
+                                    ttsUtteranceIdx++
+                                    ttsPaused = false
+                                    ttsRestartNonce++
+                                } else if (currentChapterIdx < chapters.lastIndex) {
+                                    currentChapterIdx++
+                                    currentPageInChapter = 0
+                                    ttsUtteranceIdx = 0
+                                    ttsCurrentPageStartChar = 0
+                                    ttsPaused = false
+                                    ttsRestartNonce++
+                                }
+                            }
+                            .padding(vertical = 11.dp),
+                    ) {
+                        Text("下一句", fontSize = 12.sp, fontWeight = FontWeight.Medium, color = MiuixTheme.colorScheme.onSurface)
+                    }
+
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(0.85f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFFEF4444).copy(alpha = 0.12f))
+                            .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                stopTtsPlayback()
+                                showTtsSheet = false
+                            }
+                            .padding(vertical = 11.dp),
+                    ) {
+                        Text("停止", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFEF4444))
+                    }
+                }
+
+                // Speed Slider + Dual-Role Switch
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(12.dp),
+                    ) {
+                        val speedLabel = "${((ttsConfig.globalSpeed * 10).roundToInt() / 10f)}×"
+                        Text("朗读语速：$speedLabel", fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+                        Slider(
+                            value = ttsConfig.globalSpeed,
+                            onValueChange = { onUpdateTtsConfig(ttsConfig.copy(globalSpeed = (it * 20).roundToInt() / 20f)) },
+                            valueRange = 0.6f..2.2f,
+                        )
+                        SwitchPreference(
+                            title = "旁白 / 对话双角色分轨",
+                            summary = if (ttsConfig.enableDualRole) {
+                                "旁白：${activeNarratorSpeaker.name} · 对话：${activeDialogueSpeaker.name}"
+                            } else {
+                                "自动识别引号对话并切换对话音色"
+                            },
+                            checked = ttsConfig.enableDualRole,
+                            onCheckedChange = { onUpdateTtsConfig(ttsConfig.copy(enableDualRole = it)) },
+                        )
+                    }
+                }
+
+                // Sleep Timer Chips
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(12.dp),
+                    ) {
+                        Text(
+                            text = when {
+                                ttsSleepAfterChapter -> "定时关闭：读完本章自动停止"
+                                ttsSleepRemainingMin > 0 -> "定时关闭：剩余约 ${ttsSleepRemainingMin} 分钟"
+                                else -> "定时关闭：未开启"
+                            },
+                            fontSize = 12.sp,
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            listOf(
+                                0 to "关闭",
+                                15 to "15分",
+                                30 to "30分",
+                                60 to "60分",
+                                -1 to "本章完",
+                            ).forEach { (mins, label) ->
+                                val selected = when (mins) {
+                                    -1 -> ttsSleepAfterChapter
+                                    0 -> !ttsSleepAfterChapter && ttsSleepEndTimeMs == 0L
+                                    else -> !ttsSleepAfterChapter && ttsSleepRemainingMin in (mins - 2)..(mins + 1) && ttsSleepEndTimeMs > 0L
+                                }
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (selected) MiuixTheme.colorScheme.primary
+                                            else MiuixTheme.colorScheme.surfaceContainer,
+                                        )
+                                        .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = true) {
+                                            when (mins) {
+                                                0 -> {
+                                                    ttsSleepAfterChapter = false
+                                                    ttsSleepEndTimeMs = 0L
+                                                    ttsSleepRemainingMin = 0
+                                                }
+                                                -1 -> {
+                                                    ttsSleepEndTimeMs = 0L
+                                                    ttsSleepRemainingMin = 0
+                                                    ttsSleepAfterChapter = true
+                                                }
+                                                else -> {
+                                                    ttsSleepAfterChapter = false
+                                                    ttsSleepEndTimeMs = PlatformBridge.currentTimeMillis() + mins * 60_000L
+                                                    ttsSleepRemainingMin = mins
+                                                }
+                                            }
+                                        }
+                                        .padding(vertical = 8.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) MiuixTheme.colorScheme.onPrimary else MiuixTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Open Full-Screen MultiTTS Voice & Config Manager
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MiuixTheme.colorScheme.surfaceContainer)
+                        .hyperOsPressScale(pressedScale = 0.96f, hapticOnTap = true) {
+                            showTtsSheet = false
+                            onOpenTtsManager()
+                        }
+                        .padding(vertical = 13.dp),
+                ) {
+                    Text(
+                        text = "切换音色 / 导入 MultiTTS 配置文件 (${importedTtsSpeakers.size + systemTtsSpeakers.size} 个音色)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.primary,
+                    )
                 }
             }
         }

@@ -27,6 +27,7 @@ import platform.Foundation.NSUTF16StringEncoding
 import platform.Foundation.NSUTF8StringEncoding
 import platform.Foundation.NSUserDefaults
 import platform.Foundation.NSUserDomainMask
+import platform.Foundation.base64EncodedStringWithOptions
 import platform.Foundation.create
 import platform.Foundation.dataTaskWithRequest
 import platform.Foundation.dataWithContentsOfFile
@@ -57,6 +58,7 @@ import platform.UIKit.UIViewController
 import platform.UIKit.UIWindow
 import platform.UIKit.UIWindowScene
 import platform.UniformTypeIdentifiers.UTType
+import platform.UniformTypeIdentifiers.UTTypeData
 import platform.UniformTypeIdentifiers.UTTypeJSON
 import platform.UniformTypeIdentifiers.UTTypePDF
 import platform.UniformTypeIdentifiers.UTTypePlainText
@@ -76,6 +78,34 @@ actual object PlatformBridge {
     private var bgListener: (() -> Unit)? = null
     private var bgObserversInstalled: Boolean = false
     private var lastBgFireMs: Long = 0L
+
+    // Native Swift AVFoundation + MediaPlayer TTS bridge callbacks
+    private var ttsListVoicesFn: (() -> String)? = null
+    private var ttsSpeakSystemFn: ((String, String, String, String, String, (Boolean) -> Unit) -> Unit)? = null
+    private var ttsPlayAudioBase64Fn: ((String, String, String, (Boolean) -> Unit) -> Unit)? = null
+    private var ttsControlFn: ((String) -> Unit)? = null
+    private var ttsNowPlayingFn: ((String, String, Boolean) -> Unit)? = null
+    private var ttsRemoteCommandListener: ((String) -> Unit)? = null
+
+    fun setTtsBridge(
+        listVoices: () -> String,
+        speakSystem: (String, String, String, String, String, (Boolean) -> Unit) -> Unit,
+        playAudioBase64: (String, String, String, (Boolean) -> Unit) -> Unit,
+        control: (String) -> Unit,
+        updateNowPlaying: (String, String, Boolean) -> Unit,
+    ) {
+        ttsListVoicesFn = listVoices
+        ttsSpeakSystemFn = speakSystem
+        ttsPlayAudioBase64Fn = playAudioBase64
+        ttsControlFn = control
+        ttsNowPlayingFn = updateNowPlaying
+    }
+
+    fun notifyTtsRemoteCommand(command: String) {
+        dispatch_async(dispatch_get_main_queue()) {
+            ttsRemoteCommandListener?.invoke(command)
+        }
+    }
 
     actual fun setAppBackgroundListener(listener: (() -> Unit)?) {
         bgListener = listener
@@ -705,6 +735,158 @@ actual object PlatformBridge {
                 sourceUrl.stopAccessingSecurityScopedResource()
             }
         }
+    }
+
+    actual fun pickBinaryDocument(onPicked: (fileName: String?, bytes: ByteArray?) -> Unit) {
+        dispatch_async(dispatch_get_main_queue()) {
+            val presenter = topViewController()
+            if (presenter == null) {
+                onPicked(null, null)
+                return@dispatch_async
+            }
+            val types = listOf<UTType>(UTTypeData, UTTypeJSON, UTTypePlainText)
+            val picker = UIDocumentPickerViewController(
+                forOpeningContentTypes = types,
+                asCopy = true,
+            )
+            picker.allowsMultipleSelection = false
+
+            val delegate = object : NSObject(), UIDocumentPickerDelegateProtocol {
+                override fun documentPicker(
+                    controller: UIDocumentPickerViewController,
+                    didPickDocumentsAtURLs: List<*>,
+                ) {
+                    activePickerDelegate = null
+                    val url = didPickDocumentsAtURLs.firstOrNull() as? NSURL
+                    if (url == null) {
+                        onPicked(null, null)
+                        return
+                    }
+                    val accessed = url.startAccessingSecurityScopedResource()
+                    var pickedName: String? = null
+                    var pickedBytes: ByteArray? = null
+                    try {
+                        val p = url.path
+                        pickedName = url.lastPathComponent ?: p?.substringAfterLast('/')
+                        if (p != null) {
+                            pickedBytes = NSData.dataWithContentsOfFile(p)?.let { nsDataToByteArray(it) }
+                        }
+                    } finally {
+                        if (accessed) url.stopAccessingSecurityScopedResource()
+                    }
+                    onPicked(pickedName, pickedBytes)
+                }
+
+                override fun documentPickerWasCancelled(controller: UIDocumentPickerViewController) {
+                    activePickerDelegate = null
+                    onPicked(null, null)
+                }
+            }
+            activePickerDelegate = delegate
+            picker.delegate = delegate
+            presenter.presentViewController(picker, animated = true, completion = null)
+        }
+    }
+
+    actual fun listSystemTtsVoicesJson(): String = ttsListVoicesFn?.invoke() ?: "[]"
+
+    actual fun ttsSpeakSystem(
+        text: String,
+        voiceId: String,
+        rate: Float,
+        pitch: Float,
+        volume: Float,
+        onDone: (Boolean) -> Unit,
+    ) {
+        val fn = ttsSpeakSystemFn
+        if (fn == null) {
+            onDone(false)
+            return
+        }
+        fn(text, voiceId, rate.toString(), pitch.toString(), volume.toString(), onDone)
+    }
+
+    actual fun ttsPlayAudioBytes(
+        audioBytes: ByteArray,
+        rate: Float,
+        volume: Float,
+        onDone: (Boolean) -> Unit,
+    ) {
+        val fn = ttsPlayAudioBase64Fn
+        if (fn == null || audioBytes.isEmpty()) {
+            onDone(false)
+            return
+        }
+        val b64 = byteArrayToNsData(audioBytes).base64EncodedStringWithOptions(0uL)
+        fn(b64, rate.toString(), volume.toString(), onDone)
+    }
+
+    actual fun ttsPause() {
+        ttsControlFn?.invoke("pause")
+    }
+
+    actual fun ttsResume() {
+        ttsControlFn?.invoke("resume")
+    }
+
+    actual fun ttsStop() {
+        ttsControlFn?.invoke("stop")
+    }
+
+    actual fun ttsUpdateNowPlaying(title: String, subtitle: String, isPlaying: Boolean) {
+        ttsNowPlayingFn?.invoke(title, subtitle, isPlaying)
+    }
+
+    actual fun setTtsRemoteCommandListener(listener: ((String) -> Unit)?) {
+        ttsRemoteCommandListener = listener
+    }
+
+    actual fun httpRequestBytes(
+        method: String,
+        urlString: String,
+        headers: Map<String, String>,
+        body: String?,
+        timeoutSeconds: Double,
+        onResult: (WebDavHttpResponse) -> Unit,
+    ) {
+        val nsUrl = NSURL.URLWithString(urlString)
+        if (nsUrl == null) {
+            dispatch_async(dispatch_get_main_queue()) {
+                onResult(WebDavHttpResponse(statusCode = -1, errorMessage = "无效 URL：$urlString"))
+            }
+            return
+        }
+        val request = NSMutableURLRequest.requestWithURL(nsUrl)
+        request.setHTTPMethod(method.uppercase())
+        request.setTimeoutInterval(timeoutSeconds.coerceIn(5.0, 30.0))
+        var hasUa = false
+        headers.forEach { (k, v) ->
+            if (k.equals("User-Agent", ignoreCase = true)) hasUa = true
+            request.setValue(v, forHTTPHeaderField = k)
+        }
+        if (!hasUa) {
+            request.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
+                forHTTPHeaderField = "User-Agent",
+            )
+        }
+        if (body != null) {
+            request.setHTTPBody(byteArrayToNsData(body.encodeToByteArray()))
+        }
+        val task = NSURLSession.sharedSession.dataTaskWithRequest(request) { data, response, error ->
+            val result = if (error != null) {
+                WebDavHttpResponse(statusCode = -1, errorMessage = error.localizedDescription)
+            } else {
+                val httpResp = response as? NSHTTPURLResponse
+                val code = httpResp?.statusCode?.toInt() ?: -1
+                val bytes = if (data != null && data.length > 0uL) nsDataToByteArray(data) else null
+                WebDavHttpResponse(statusCode = code, body = bytes)
+            }
+            dispatch_async(dispatch_get_main_queue()) {
+                onResult(result)
+            }
+        }
+        task.resume()
     }
 
     private fun ensureBooksDirectory(): String? {
