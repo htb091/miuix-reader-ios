@@ -142,13 +142,14 @@ private const val PREF_KEY_DELETED_IDS = "miuix_reader_deleted_ids_v1"
 private const val PREF_KEY_RESTORED_ANDROID_BOOKS = "miuix_reader_restored_android_books_v1"
 private const val PREF_KEY_ONLINE_BOOKS = "miuix_reader_online_books_v1"
 private const val PREF_KEY_DAILY_READ_MINUTES = "miuix_reader_daily_read_minutes_v1"
-private const val PREF_KEY_SYNC_ANCHORS = "miuix_reader_sync_anchors_v1"
+private const val PREF_KEY_SYNC_ANCHORS = "miuix_reader_sync_anchors_v2"
 
 @Serializable
 private data class BookSyncAnchor(
     val remoteChapterIndex: Int = 0,
     val remoteChapterTitle: String = "",
     val indexOffset: Int = 0,
+    val localTotalChapters: Int = 0,
     val calibrated: Boolean = false,
 )
 
@@ -398,13 +399,45 @@ fun MiuixReaderApp() {
         return BookContentCache.get(book.id, book.tocRuleId)?.parseResult?.chapters
     }
 
+    /**
+     * Guarantees local TXT/EPUB chapters are loaded & cached before WebDAV comparison/upload,
+     * eliminating the cold-open / background-sync race where `localChapters == null` skipped calibration!
+     */
+    suspend fun ensureChaptersForSync(book: LocalBook): List<BookChapter>? {
+        cachedChaptersForBook(book)?.let { return it }
+        if (!book.isOnlineBook && book.filePath != null && (book.format == BookFormat.TXT || book.format == BookFormat.EPUB)) {
+            return withContext(Dispatchers.Default) {
+                runCatching { BookContentCache.loadAndCacheBlocking(book, book.tocRuleId).parseResult.chapters }.getOrNull()
+            }
+        }
+        return null
+    }
+
+    fun isExactAndroidTxtBook(book: LocalBook): Boolean =
+        book.format == BookFormat.TXT && !book.isOnlineBook && book.filePath != null
+
+    fun validSyncOffsetFor(book: LocalBook, chapters: List<BookChapter>?): Int {
+        val anchor = syncAnchors[book.id] ?: return 0
+        if (chapters != null && anchor.localTotalChapters > 0 && anchor.localTotalChapters != chapters.size) {
+            // TOC chapter count changed (e.g. upgraded to exact Android TXT rule) — drop stale offset!
+            return 0
+        }
+        return anchor.indexOffset
+    }
+
     fun updateSyncAnchor(bookId: String, anchor: BookSyncAnchor) {
         val next = syncAnchors + (bookId to anchor)
         syncAnchors = next
         saveSyncAnchors(next)
     }
 
-    fun recordCalibratedOffset(bookId: String, offset: Int, remoteIdx: Int? = null, remoteTitle: String? = null) {
+    fun recordCalibratedOffset(
+        bookId: String,
+        offset: Int,
+        remoteIdx: Int? = null,
+        remoteTitle: String? = null,
+        localTotalChapters: Int? = null,
+    ) {
         val prev = syncAnchors[bookId]
         updateSyncAnchor(
             bookId,
@@ -412,6 +445,7 @@ fun MiuixReaderApp() {
                 remoteChapterIndex = remoteIdx ?: prev?.remoteChapterIndex ?: 0,
                 remoteChapterTitle = remoteTitle ?: prev?.remoteChapterTitle.orEmpty(),
                 indexOffset = offset,
+                localTotalChapters = localTotalChapters ?: prev?.localTotalChapters ?: 0,
                 calibrated = true,
             ),
         )
@@ -452,7 +486,7 @@ fun MiuixReaderApp() {
     ) {
         val currentBook = books.firstOrNull { it.id == bookId }
         val chapters = currentBook?.let { cachedChaptersForBook(it) }
-        val existingOffset = preCalibratedOffset ?: syncAnchors[bookId]?.indexOffset ?: 0
+        val existingOffset = preCalibratedOffset ?: currentBook?.let { validSyncOffsetFor(it, chapters) } ?: 0
 
         val resolvedIdx: Int
         if (!chapters.isNullOrEmpty()) {
@@ -464,14 +498,28 @@ fun MiuixReaderApp() {
             )
             resolvedIdx = match.index
             if (match.matchedByTitle) {
+                val rawMeasured = remote.durChapterIndex - match.index
+                val safeOffset = when {
+                    preCalibratedOffset != null -> preCalibratedOffset
+                    currentBook != null && isExactAndroidTxtBook(currentBook) && rawMeasured > 0 -> 0
+                    remote.client == "folio-ios" -> existingOffset
+                    else -> rawMeasured
+                }
                 recordCalibratedOffset(
                     bookId = bookId,
-                    offset = remote.durChapterIndex - match.index,
+                    offset = safeOffset,
                     remoteIdx = remote.durChapterIndex,
                     remoteTitle = remote.durChapterTitle.orEmpty(),
+                    localTotalChapters = chapters.size,
                 )
             } else if (preCalibratedOffset != null) {
-                recordCalibratedOffset(bookId, preCalibratedOffset, remote.durChapterIndex, remote.durChapterTitle.orEmpty())
+                recordCalibratedOffset(
+                    bookId = bookId,
+                    offset = preCalibratedOffset,
+                    remoteIdx = remote.durChapterIndex,
+                    remoteTitle = remote.durChapterTitle.orEmpty(),
+                    localTotalChapters = chapters.size,
+                )
             }
         } else {
             resolvedIdx = (remote.durChapterIndex - existingOffset).coerceAtLeast(0)
@@ -798,20 +846,39 @@ fun MiuixReaderApp() {
         appScope.launch {
             if (!silent) statusMessage = "正在同步《${book.name}》进度…"
             val latestBook = books.firstOrNull { it.id == book.id } ?: book
-            val offset = syncAnchors[latestBook.id]?.indexOffset ?: 0
-            val chapters = withContext(Dispatchers.Default) { cachedChaptersForBook(latestBook) }
+            val chapters = ensureChaptersForSync(latestBook)
+            val offset = validSyncOffsetFor(latestBook, chapters)
+            // If TOC rule upgraded (e.g. 727 -> 724) and local book's durChapterTitle now sits at a new index,
+            // align latestBook's local index by title BEFORE comparing/uploading so we never upload a stale 727-era index!
+            val alignedBook = if (!chapters.isNullOrEmpty() && latestBook.durChapterTitle.isNotBlank()) {
+                val m = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
+                    chapters = chapters,
+                    fallbackIndex = latestBook.durChapterIndex.coerceIn(0, chapters.lastIndex),
+                    targetTitle = latestBook.durChapterTitle,
+                )
+                if (m.matchedByTitle && m.index != latestBook.durChapterIndex) {
+                    val fixed = latestBook.copy(durChapterIndex = m.index, totalChapters = chapters.size)
+                    books = books.map { if (it.id == fixed.id) fixed else it }
+                    fixed
+                } else {
+                    latestBook
+                }
+            } else {
+                latestBook
+            }
             when (
                 val res = WebDavSyncEngine.syncBookProgress(
                     config = cfg,
-                    book = latestBook,
+                    book = alignedBook,
                     androidIndexOffset = offset,
                     localChapters = chapters,
+                    isExactAndroidTxtToc = isExactAndroidTxtBook(alignedBook),
                 )
             ) {
                 is SingleSyncResult.Pulled -> {
-                    dirtySyncBookIds = dirtySyncBookIds - latestBook.id
+                    dirtySyncBookIds = dirtySyncBookIds - alignedBook.id
                     applyRemoteProgress(
-                        bookId = latestBook.id,
+                        bookId = alignedBook.id,
                         remote = res.progress,
                         matchedName = res.matchedName,
                         matchedAuthor = res.matchedAuthor,
@@ -821,15 +888,19 @@ fun MiuixReaderApp() {
                 }
 
                 is SingleSyncResult.Pushed -> {
-                    dirtySyncBookIds = dirtySyncBookIds - latestBook.id
-                    res.calibratedOffset?.let { recordCalibratedOffset(latestBook.id, it) }
-                    if (!silent) statusMessage = "已上传进度至云端：${latestBook.name}"
+                    dirtySyncBookIds = dirtySyncBookIds - alignedBook.id
+                    res.calibratedOffset?.let {
+                        recordCalibratedOffset(alignedBook.id, it, localTotalChapters = chapters?.size)
+                    }
+                    if (!silent) statusMessage = "已上传进度至云端：${alignedBook.name}"
                 }
 
                 is SingleSyncResult.UpToDate -> {
-                    dirtySyncBookIds = dirtySyncBookIds - latestBook.id
-                    res.calibratedOffset?.let { recordCalibratedOffset(latestBook.id, it) }
-                    if (!silent) statusMessage = "云端与本地进度已一致：${latestBook.name}"
+                    dirtySyncBookIds = dirtySyncBookIds - alignedBook.id
+                    res.calibratedOffset?.let {
+                        recordCalibratedOffset(alignedBook.id, it, localTotalChapters = chapters?.size)
+                    }
+                    if (!silent) statusMessage = "云端与本地进度已一致：${alignedBook.name}"
                 }
 
                 is SingleSyncResult.Error -> {
@@ -861,16 +932,36 @@ fun MiuixReaderApp() {
             }
         }
         appScope.launch {
-            val anchorSnapshot = syncAnchors
+            // Ensure local chapters are loaded & pre-align any book whose TOC count changed before syncing!
+            val alignedTargets = shelfBooksOnly.map { b ->
+                if (targetSet != null && b.id !in targetSet) return@map b
+                val chs = ensureChaptersForSync(b)
+                if (!chs.isNullOrEmpty() && b.durChapterTitle.isNotBlank()) {
+                    val m = ChapterTitleMatcher.resolveChapterIndexWithConfidence(
+                        chapters = chs,
+                        fallbackIndex = b.durChapterIndex.coerceIn(0, chs.lastIndex),
+                        targetTitle = b.durChapterTitle,
+                    )
+                    if (m.matchedByTitle && m.index != b.durChapterIndex) {
+                        b.copy(durChapterIndex = m.index, totalChapters = chs.size)
+                    } else {
+                        b
+                    }
+                } else {
+                    b
+                }
+            }
             val summary = WebDavSyncEngine.syncSelectedBooks(
                 config = cfg,
-                books = shelfBooksOnly,
+                books = alignedTargets,
                 selectedIds = targetSet,
-                offsetProvider = { b -> anchorSnapshot[b.id]?.indexOffset ?: 0 },
-                chaptersProvider = { b -> cachedChaptersForBook(b) },
+                offsetProvider = { b -> validSyncOffsetFor(b, cachedChaptersForBook(b)) },
+                chaptersProvider = { b -> ensureChaptersForSync(b) },
+                exactTxtProvider = { b -> isExactAndroidTxtBook(b) },
             )
             summary.calibratedOffsets.forEach { (bookId, measuredOffset) ->
-                recordCalibratedOffset(bookId, measuredOffset)
+                val chSize = alignedTargets.firstOrNull { it.id == bookId }?.let { cachedChaptersForBook(it)?.size }
+                recordCalibratedOffset(bookId, measuredOffset, localTotalChapters = chSize)
             }
             summary.pulled.forEach { (bookId, pulled) ->
                 applyRemoteProgress(

@@ -43,6 +43,7 @@ data class LegadoBookProgress(
     val durChapterPos: Int = 0,
     val durChapterTime: Long = 0L,
     val durChapterTitle: String? = null,
+    val client: String? = null,
 ) {
     fun remoteFileName(): String {
         val safeName = name.replace("/", "_")

@@ -245,6 +245,7 @@ object WebDavSyncEngine {
         cachedRemoteFiles: List<String>? = null,
         androidIndexOffset: Int = 0,
         localChapters: List<BookChapter>? = null,
+        isExactAndroidTxtToc: Boolean = false,
     ): SingleSyncResult {
         if (!config.isConfigured) {
             return SingleSyncResult.Error("尚未配置 WebDAV 账号密码，请前往「设置」配置")
@@ -274,8 +275,10 @@ object WebDavSyncEngine {
         }
 
         // Self-calibrate `remoteIdx - localIdx` whenever remote has a chapter title and iOS has the TOC!
-        // This is idempotent for BOTH Android-written and calibrated-iOS-written progress files.
+        // Guard against poisoned legacy iOS uploads: for exact-Android-parity TXT TOCs, never learn a
+        // bogus positive offset (`remoteIdx > localIdx`) from an old drifted cloud file — heal it instead!
         var calibratedOffset: Int? = null
+        var healPoisonedCloud = false
         val effectiveOffset = if (
             remoteProgress != null &&
             !remoteProgress.durChapterTitle.isNullOrBlank() &&
@@ -290,8 +293,27 @@ object WebDavSyncEngine {
             )
             if (match.matchedByTitle) {
                 val measured = remoteProgress.durChapterIndex - match.index
-                calibratedOffset = measured
-                measured
+                when {
+                    isExactAndroidTxtToc && measured > 0 -> {
+                        // Cloud JSON still holds an old inflated iOS index (e.g. 556 instead of Android's 553).
+                        // Keep offset=0 and repair WebDAV back to the true Android-exact index when iOS is at/past this chapter!
+                        calibratedOffset = 0
+                        if (book.durChapterIndex >= match.index) {
+                            healPoisonedCloud = true
+                        }
+                        0
+                    }
+
+                    remoteProgress.client == "folio-ios" && measured != androidIndexOffset -> {
+                        // Ignore self-written offset drift; keep existing calibrated offset
+                        androidIndexOffset
+                    }
+
+                    else -> {
+                        calibratedOffset = measured
+                        measured
+                    }
+                }
             } else {
                 androidIndexOffset
             }
@@ -306,6 +328,7 @@ object WebDavSyncEngine {
             name = remoteProgress?.name?.takeIf { it.isNotBlank() } ?: book.name,
             author = remoteProgress?.author?.takeIf { it.isNotBlank() } ?: cleanLocalAuthor,
             durChapterIndex = wireChapterIndex,
+            client = "folio-ios",
         )
 
         val localIsUnread = book.durChapterIndex == 0 && book.durChapterPos == 0
@@ -315,7 +338,7 @@ object WebDavSyncEngine {
                 !remoteProgress.durChapterTitle.isNullOrBlank()
             )
 
-        if (remoteProgress != null) {
+        if (remoteProgress != null && !healPoisonedCloud) {
             // CRITICAL: Never let an unread local book (e.g. freshly imported EPUB/TXT) overwrite
             // real Android cloud progress! Always pull remote progress when local is unread.
             val remoteIsNewer = when {
@@ -341,7 +364,7 @@ object WebDavSyncEngine {
                     calibratedOffset = calibratedOffset,
                 )
             }
-        } else if (localIsUnread && book.durChapterTime == 0L) {
+        } else if (remoteProgress == null && localIsUnread && book.durChapterTime == 0L) {
             // Unread local book with no cloud entry yet: don't pollute WebDAV with empty 0-progress JSON!
             return SingleSyncResult.UpToDate(calibratedOffset = calibratedOffset)
         }
@@ -369,13 +392,15 @@ object WebDavSyncEngine {
         config: WebDavConfig,
         books: List<LocalBook>,
         offsetProvider: (LocalBook) -> Int = { 0 },
-        chaptersProvider: (LocalBook) -> List<BookChapter>? = { null },
+        chaptersProvider: suspend (LocalBook) -> List<BookChapter>? = { null },
+        exactTxtProvider: (LocalBook) -> Boolean = { false },
     ): BatchSyncResult = syncSelectedBooks(
         config = config,
         books = books,
         selectedIds = null,
         offsetProvider = offsetProvider,
         chaptersProvider = chaptersProvider,
+        exactTxtProvider = exactTxtProvider,
     )
 
     /**
@@ -387,7 +412,8 @@ object WebDavSyncEngine {
         books: List<LocalBook>,
         selectedIds: Set<String>? = null,
         offsetProvider: (LocalBook) -> Int = { 0 },
-        chaptersProvider: (LocalBook) -> List<BookChapter>? = { null },
+        chaptersProvider: suspend (LocalBook) -> List<BookChapter>? = { null },
+        exactTxtProvider: (LocalBook) -> Boolean = { false },
     ): BatchSyncResult {
         if (!config.isConfigured) {
             return BatchSyncResult(emptyMap(), 0, 0, 0, emptySet(), emptyMap(), "尚未配置 WebDAV")
@@ -422,6 +448,7 @@ object WebDavSyncEngine {
                     cachedRemoteFiles = remoteFiles,
                     androidIndexOffset = offsetProvider(book),
                     localChapters = chaptersProvider(book),
+                    isExactAndroidTxtToc = exactTxtProvider(book),
                 )
             ) {
                 is SingleSyncResult.Pulled -> {

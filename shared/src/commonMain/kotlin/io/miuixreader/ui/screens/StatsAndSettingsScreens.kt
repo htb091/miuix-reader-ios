@@ -831,7 +831,7 @@ fun SettingsScreen(
                         )
                         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
                             Text(
-                                text = "Folio · iOS 16 (v2.0.1)",
+                                text = "Folio · iOS 16 (v2.0.2)",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MiuixTheme.colorScheme.onSurface,

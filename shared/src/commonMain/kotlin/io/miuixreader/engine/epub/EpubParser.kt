@@ -101,14 +101,16 @@ object EpubParser {
             val rawBytes = extracted[spinePath] ?: continue
             val html = rawBytes.decodeToString()
             val converted = htmlToReadableText(html)
-            val bodyText = converted.bodyText
-            if (bodyText.isBlank()) continue
-
             val normKey = spinePath.lowercase()
             val chapterTitle = tocTitleByPath[normKey]
                 ?.takeIf { it.isNotBlank() }
                 ?: converted.headingTitle?.takeIf { it.isNotBlank() }
-                ?: "第 ${chapters.size + 1} 章"
+                ?: if (chapters.isEmpty()) "封面" else "第 ${chapters.size + 1} 章"
+            // Preserve image-only spine entries (e.g., cover.xhtml) so EPUB chapter indices stay 1:1 with Android Legado!
+            val bodyText = converted.bodyText.ifBlank {
+                if (chapters.isEmpty() || tocTitleByPath[normKey] != null) chapterTitle else ""
+            }
+            if (bodyText.isBlank()) continue
 
             if (fullBuilder.isNotEmpty()) {
                 fullBuilder.append("\n\n")
