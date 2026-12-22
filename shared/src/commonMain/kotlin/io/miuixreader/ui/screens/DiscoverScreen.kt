@@ -1,6 +1,9 @@
+@file:OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+
 package io.miuixreader.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -8,14 +11,20 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,12 +39,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,11 +68,13 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
@@ -86,6 +101,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.blur.layerBackdrop
@@ -307,6 +323,8 @@ fun DiscoverScreen(
     var exactSearchOnly by rememberSaveable { mutableStateOf(false) }
     var sortBySourceCount by rememberSaveable { mutableStateOf(true) }
     var searchHistory by remember { mutableStateOf(loadSearchHistory()) }
+    var editingHistory by remember { mutableStateOf(false) }
+    val isDark = MiuixTheme.colorScheme.background.red < 0.3f
 
     var searching by remember { mutableStateOf(false) }
     var searchedSourceCount by remember { mutableIntStateOf(0) }
@@ -441,8 +459,10 @@ fun DiscoverScreen(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                // Legado Search Bar
+                // Refined Legado Search Bar (matched 46dp height, IME Search action, tactile clear pill)
                 item(key = "__search_bar__") {
+                    val searchFieldBg = if (isDark) Color(0xFF1F222A) else Color.White
+                    val searchFieldBorder = if (isDark) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.07f)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -453,28 +473,37 @@ fun DiscoverScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier
                                 .weight(1f)
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(MiuixTheme.colorScheme.surface)
-                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                                .height(46.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(searchFieldBg)
+                                .border(0.8.dp, searchFieldBorder, RoundedCornerShape(15.dp))
+                                .padding(horizontal = 13.dp),
                         ) {
                             Icon(
                                 imageVector = MiuixReaderIcons.Search,
                                 contentDescription = null,
                                 tint = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                modifier = Modifier.size(18.dp),
+                                modifier = Modifier.size(17.dp),
                             )
-                            Box(modifier = Modifier.weight(1f)) {
+                            Box(
+                                contentAlignment = Alignment.CenterStart,
+                                modifier = Modifier.weight(1f),
+                            ) {
                                 if (searchQuery.isEmpty()) {
                                     Text(
-                                        text = "输入书名或作者全网搜书…",
+                                        text = "搜索书名或作者…",
                                         fontSize = 14.sp,
-                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.78f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                                 BasicTextField(
                                     value = searchQuery,
                                     onValueChange = { searchQuery = it },
                                     singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                    keyboardActions = KeyboardActions(onSearch = { triggerSearch() }),
                                     textStyle = TextStyle(
                                         fontSize = 14.sp,
                                         color = MiuixTheme.colorScheme.onSurface,
@@ -484,30 +513,42 @@ fun DiscoverScreen(
                                 )
                             }
                             if (searchQuery.isNotEmpty()) {
-                                Text(
-                                    text = "清除",
-                                    fontSize = 11.sp,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(MiuixTheme.colorScheme.onSurface.copy(alpha = if (isDark) 0.16f else 0.10f))
                                         .clickable {
+                                            PlatformBridge.hapticLight()
                                             searchQuery = ""
                                             rawSearchResults = emptyList()
                                             searchHint = null
                                             activeSearchJob?.cancel()
                                             searching = false
-                                        }
-                                        .padding(horizontal = 4.dp),
-                                )
+                                        },
+                                ) {
+                                    Text(
+                                        text = "×",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                    )
+                                }
                             }
                         }
 
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(16.dp))
-                                .background(MiuixTheme.colorScheme.primary)
-                                .hyperOsPressScale(hapticOnTap = false) {
+                                .height(46.dp)
+                                .clip(RoundedCornerShape(15.dp))
+                                .background(
+                                    if (searching) Color(0xFFE05252) else MiuixTheme.colorScheme.primary,
+                                )
+                                .hyperOsPressScale(pressedScale = 0.94f, hapticOnTap = false) {
                                     if (searching) {
+                                        PlatformBridge.hapticLight()
                                         activeSearchJob?.cancel()
                                         searching = false
                                         searchHint = "已停止搜索（已聚合 ${aggregatedResults.size} 本）"
@@ -515,19 +556,19 @@ fun DiscoverScreen(
                                         triggerSearch()
                                     }
                                 }
-                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                                .padding(horizontal = 18.dp),
                         ) {
                             Text(
                                 text = if (searching) "停止" else "搜索",
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MiuixTheme.colorScheme.onPrimary,
+                                color = Color.White,
                             )
                         }
                     }
                 }
 
-                // Legado Search Filter & Sort Controls
+                // Legado Search Filter & Sort Controls + Source Status Shortcut
                 item(key = "__search_filters__") {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -539,6 +580,7 @@ fun DiscoverScreen(
                         SearchFilterChip(
                             label = "精确搜索",
                             selected = exactSearchOnly,
+                            isDark = isDark,
                             onClick = {
                                 PlatformBridge.hapticLight()
                                 exactSearchOnly = !exactSearchOnly
@@ -547,48 +589,81 @@ fun DiscoverScreen(
                         SearchFilterChip(
                             label = "按来源数排序",
                             selected = sortBySourceCount,
+                            isDark = isDark,
                             onClick = {
                                 PlatformBridge.hapticLight()
                                 sortBySourceCount = !sortBySourceCount
                             },
                         )
-                        if (sources.isEmpty()) {
-                            SearchFilterChip(
-                                label = "前往设置导入书源 ▸",
-                                selected = true,
-                                onClick = {
-                                    PlatformBridge.hapticLight()
-                                    onNavigateToSourceSettings()
-                                },
-                            )
-                        }
+                        SearchFilterChip(
+                            label = if (sources.isEmpty()) "导入书源 ▸" else "书源管理 ($readySourcesCount)",
+                            selected = sources.isEmpty(),
+                            isDark = isDark,
+                            onClick = {
+                                PlatformBridge.hapticLight()
+                                onNavigateToSourceSettings()
+                            },
+                        )
                     }
                 }
 
-                // Streaming Search Progress Bar
+                // Streaming Search Progress Card with Miuix InfiniteProgressIndicator
                 if (searching && totalSearchSourceCount > 0) {
                     item(key = "__search_progress__") {
-                        val frac = (searchedSourceCount.toFloat() / totalSearchSourceCount.coerceAtLeast(1)).coerceIn(0.05f, 1f)
-                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        val frac = (searchedSourceCount.toFloat() / totalSearchSourceCount.coerceAtLeast(1)).coerceIn(0.04f, 1f)
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(7.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isDark) Color(0xFF1C1F26) else Color.White)
+                                .border(
+                                    0.8.dp,
+                                    if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f),
+                                    RoundedCornerShape(14.dp),
+                                )
+                                .padding(horizontal = 13.dp, vertical = 10.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                InfiniteProgressIndicator(
+                                    color = MiuixTheme.colorScheme.primary,
+                                    size = 15.dp,
+                                    strokeWidth = 1.8.dp,
+                                    orbitingDotSize = 1.8.dp,
+                                )
+                                Text(
+                                    text = searchHint ?: "正在检索书源…",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MiuixTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "${(frac * 100).toInt()}%",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MiuixTheme.colorScheme.primary,
+                                )
+                            }
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(3.dp)
-                                    .clip(RoundedCornerShape(2.dp))
-                                    .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.08f)),
+                                    .height(3.5.dp)
+                                    .clip(CircleShape)
+                                    .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.10f)),
                             ) {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth(frac)
                                         .fillMaxHeight()
+                                        .clip(CircleShape)
                                         .background(MiuixTheme.colorScheme.primary),
-                                )
-                            }
-                            if (!searchHint.isNullOrBlank()) {
-                                Text(
-                                    text = searchHint!!,
-                                    fontSize = 11.sp,
-                                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 )
                             }
                         }
@@ -678,72 +753,135 @@ fun DiscoverScreen(
                     }
                 }
 
-                // Search History Card (shown when idle with no results yet, matching Legado Android)
+                // Search History Section: Dynamic-Width Rounded-Rectangle Chip Controls in FlowRow
                 if (aggregatedResults.isEmpty() && !searching && searchHistory.isNotEmpty()) {
                     item(key = "__search_history__") {
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                    .padding(horizontal = 14.dp, vertical = 14.dp),
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
-                                    Text(
-                                        text = "搜索历史",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MiuixTheme.colorScheme.onSurface,
-                                    )
-                                    Text(
-                                        text = "清空历史",
-                                        fontSize = 12.sp,
-                                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
-                                        modifier = Modifier
-                                            .clickable {
-                                                PlatformBridge.hapticLight()
-                                                searchHistory = emptyList()
-                                                saveSearchHistory(emptyList())
-                                            }
-                                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                                    )
-                                }
-                                searchHistory.chunked(3).forEach { rowKeywords ->
                                     Row(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
-                                        rowKeywords.forEach { kw ->
-                                            Box(
-                                                contentAlignment = Alignment.Center,
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(MiuixTheme.colorScheme.surfaceContainer)
-                                                    .hyperOsPressScale(pressedScale = 0.95f, hapticOnTap = true) {
-                                                        triggerSearch(kw)
-                                                    }
-                                                    .padding(horizontal = 8.dp, vertical = 7.dp),
-                                            ) {
-                                                Text(
-                                                    text = kw,
-                                                    fontSize = 12.sp,
-                                                    color = MiuixTheme.colorScheme.onSurface,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                            }
-                                        }
-                                        repeat(3 - rowKeywords.size) {
-                                            Spacer(modifier = Modifier.weight(1f))
-                                        }
+                                        Text(
+                                            text = "搜索历史",
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MiuixTheme.colorScheme.onSurface,
+                                        )
+                                        Text(
+                                            text = "${searchHistory.size}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.8f),
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Text(
+                                            text = if (editingHistory) "完成" else "管理",
+                                            fontSize = 12.sp,
+                                            fontWeight = if (editingHistory) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (editingHistory) MiuixTheme.colorScheme.primary
+                                            else MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    PlatformBridge.hapticLight()
+                                                    editingHistory = !editingHistory
+                                                }
+                                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                                        )
+                                        Text(
+                                            text = "清空",
+                                            fontSize = 12.sp,
+                                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    PlatformBridge.hapticLight()
+                                                    editingHistory = false
+                                                    searchHistory = emptyList()
+                                                    saveSearchHistory(emptyList())
+                                                }
+                                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    searchHistory.forEach { kw ->
+                                        SearchHistoryChip(
+                                            keyword = kw,
+                                            isDark = isDark,
+                                            editing = editingHistory,
+                                            onClick = {
+                                                if (editingHistory) {
+                                                    val next = searchHistory.filterNot { it == kw }
+                                                    searchHistory = next
+                                                    saveSearchHistory(next)
+                                                    if (next.isEmpty()) editingHistory = false
+                                                } else {
+                                                    triggerSearch(kw)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                PlatformBridge.hapticMedium()
+                                                editingHistory = true
+                                            },
+                                        )
                                     }
                                 }
                             }
+                        }
+                    }
+                } else if (aggregatedResults.isEmpty() && !searching && searchHistory.isEmpty() && sources.isNotEmpty() && searchHint.isNullOrBlank()) {
+                    item(key = "__search_empty_idle__") {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 56.dp, bottom = 24.dp),
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(MiuixTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.10f)),
+                            ) {
+                                Icon(
+                                    imageVector = MiuixReaderIcons.Search,
+                                    contentDescription = null,
+                                    tint = MiuixTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                            Text(
+                                text = "全网多源聚合搜书",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MiuixTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "输入书名或作者，自动去重并按书源数量排序",
+                                fontSize = 12.sp,
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                            )
                         }
                     }
                 }
@@ -1590,15 +1728,87 @@ private fun OnlineBookCoverThumb(
 }
 
 @Composable
+private fun SearchHistoryChip(
+    keyword: String,
+    isDark: Boolean,
+    editing: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(11.dp)
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = if (isPressed) 0.94f else 1f,
+        animationSpec = HyperOsMotion.snappySpring(),
+        label = "historyChipScale",
+    )
+    // Distinct high-contrast rounded-rectangle surface against the Card backdrop in both themes
+    val chipBg = when {
+        editing -> MiuixTheme.colorScheme.primary.copy(alpha = if (isDark) 0.16f else 0.10f)
+        isDark -> Color(0xFF2B2F3A)
+        else -> Color(0xFFF0F3F8)
+    }
+    val chipBorder = when {
+        editing -> MiuixTheme.colorScheme.primary.copy(alpha = 0.42f)
+        isDark -> Color.White.copy(alpha = 0.11f)
+        else -> Color.Black.copy(alpha = 0.07f)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier
+            .graphicsLayer {
+                scaleX = pressScale
+                scaleY = pressScale
+            }
+            .widthIn(min = 42.dp, max = 230.dp)
+            .clip(shape)
+            .background(chipBg)
+            .border(width = 0.8.dp, color = chipBorder, shape = shape)
+            .combinedClickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    PlatformBridge.hapticLight()
+                    onClick()
+                },
+                onLongClick = onLongClick,
+            )
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+        Text(
+            text = keyword,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = MiuixTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        if (editing) {
+            Text(
+                text = "×",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MiuixTheme.colorScheme.primary,
+            )
+        }
+    }
+}
+
+@Composable
 private fun SearchFilterChip(
     label: String,
     selected: Boolean,
+    isDark: Boolean,
     onClick: () -> Unit,
 ) {
-    val bg = if (selected) {
-        MiuixTheme.colorScheme.primary.copy(alpha = 0.16f)
-    } else {
-        MiuixTheme.colorScheme.surface
+    val shape = RoundedCornerShape(11.dp)
+    val bg = when {
+        selected -> MiuixTheme.colorScheme.primary.copy(alpha = if (isDark) 0.22f else 0.13f)
+        isDark -> Color(0xFF1F222A)
+        else -> Color.White
     }
     val fg = if (selected) {
         MiuixTheme.colorScheme.primary
@@ -1608,21 +1818,21 @@ private fun SearchFilterChip(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(shape)
             .background(bg)
             .border(
                 width = 0.8.dp,
                 color = if (selected) MiuixTheme.colorScheme.primary.copy(alpha = 0.45f)
-                else MiuixTheme.colorScheme.outline.copy(alpha = 0.25f),
-                shape = RoundedCornerShape(12.dp),
+                else if (isDark) Color.White.copy(alpha = 0.09f) else Color.Black.copy(alpha = 0.07f),
+                shape = shape,
             )
             .hyperOsPressScale(pressedScale = 0.95f, hapticOnTap = false, onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 6.dp),
+            .padding(horizontal = 12.dp, vertical = 7.dp),
     ) {
         Text(
             text = label,
             fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             color = fg,
         )
     }
