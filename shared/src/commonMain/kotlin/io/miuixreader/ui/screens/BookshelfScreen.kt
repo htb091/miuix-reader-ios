@@ -764,7 +764,7 @@ private fun RecentReadingBannerCard(
     val isDark = MiuixTheme.colorScheme.background.red < 0.3f
     val pagerState = rememberPagerState(pageCount = { recentBooks.size })
     val activeBook = recentBooks.getOrElse(pagerState.currentPage) { recentBooks.first() }
-    val (accentTop, accentBottom) = remember(activeBook.coverTintHex, activeBook.id) {
+    val (accentTop, _) = remember(activeBook.coverTintHex, activeBook.id) {
         refinedCoverColors(activeBook.coverTintHex, activeBook.id)
     }
     val bannerShape = RoundedCornerShape(20.dp)
@@ -933,6 +933,7 @@ private fun RecentReadingBannerCard(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
+                        val progressFraction = book.progressPercent.coerceIn(0f, 1f)
                         Box(
                             modifier = Modifier
                                 .weight(1f)
@@ -940,20 +941,15 @@ private fun RecentReadingBannerCard(
                                 .clip(CircleShape)
                                 .background(MiuixTheme.colorScheme.onSurface.copy(alpha = 0.12f)),
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(book.progressPercent.coerceIn(0.03f, 1f))
-                                    .fillMaxHeight()
-                                    .clip(CircleShape)
-                                    .background(
-                                        Brush.horizontalGradient(
-                                            listOf(
-                                                MiuixTheme.colorScheme.primary,
-                                                accentBottom.copy(alpha = 0.85f),
-                                            ),
-                                        ),
-                                    ),
-                            )
+                            if (progressFraction > 0f) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(progressFraction.coerceAtLeast(0.03f))
+                                        .fillMaxHeight()
+                                        .clip(CircleShape)
+                                        .background(MiuixTheme.colorScheme.primary),
+                                )
+                            }
                         }
                         Text(
                             text = "$pct%",

@@ -59,6 +59,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
@@ -150,11 +151,19 @@ fun PdfReaderScreen(
             ) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
+                    if (!isClosing) {
+                        InfiniteProgressIndicator(
+                            color = MiuixTheme.colorScheme.primary,
+                            size = 28.dp,
+                            strokeWidth = 2.6.dp,
+                            orbitingDotSize = 2.6.dp,
+                        )
+                    }
                     Text(
                         text = book.name,
-                        fontSize = 18.sp,
+                        fontSize = 17.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = hudFg,
                         maxLines = 2,
@@ -163,7 +172,7 @@ fun PdfReaderScreen(
                     )
                     Text(
                         text = "PDFKit 矢量引擎加载中…",
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         color = hudSub,
                     )
                 }

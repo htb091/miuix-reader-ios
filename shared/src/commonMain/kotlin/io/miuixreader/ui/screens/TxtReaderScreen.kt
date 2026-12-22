@@ -2,10 +2,6 @@ package io.miuixreader.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -131,6 +127,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.InfiniteProgressIndicator
 import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.layerBackdrop
@@ -1050,56 +1047,50 @@ fun TxtReaderScreen(
                 }
             }
 
-            if (isLoadingBook) {
-                // Minimalist HyperOS breathing placeholder while deferred async book load runs (zero jank!)
-                val pulseTransition = rememberInfiniteTransition(label = "bookLoadPulse")
-                val pulseAlpha by pulseTransition.animateFloat(
-                    initialValue = 0.35f,
-                    targetValue = 0.85f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(700),
-                        repeatMode = RepeatMode.Reverse,
-                    ),
-                    label = "bookLoadAlpha",
-                )
+            val isLoadingCurrentOnlineChapter = isOnlineMode &&
+                currentOnlineFailure == null &&
+                onlineChapters.isNotEmpty() &&
+                onlineChapterTexts[currentChapterIdx] == null
+
+            if (isLoadingBook || isLoadingCurrentOnlineChapter) {
+                // Authentic Miuix circular orbiting-dot loading indicator
+                val loadingHeading = if (isLoadingCurrentOnlineChapter) {
+                    chapters.getOrNull(currentChapterIdx)?.title?.takeIf { it.isNotBlank() } ?: book.name
+                } else {
+                    book.name
+                }
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                     modifier = Modifier
                         .fillMaxSize()
                         .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .pointerInput(Unit) {
+                            detectTapGestures { showHud = !showHud }
+                        }
                         .padding(horizontal = 36.dp),
                 ) {
+                    InfiniteProgressIndicator(
+                        color = MiuixTheme.colorScheme.primary,
+                        size = 28.dp,
+                        strokeWidth = 2.6.dp,
+                        orbitingDotSize = 2.6.dp,
+                    )
+                    Spacer(modifier = Modifier.height(16.dp))
                     Text(
-                        text = book.name,
-                        fontSize = 18.sp,
+                        text = loadingHeading,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = palette.textColor.copy(alpha = 0.85f),
+                        color = palette.textColor.copy(alpha = 0.88f),
                         textAlign = TextAlign.Center,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(92.dp)
-                            .height(3.5.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(palette.secondaryText.copy(alpha = 0.22f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(0.55f)
-                                .fillMaxHeight()
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(MiuixTheme.colorScheme.primary.copy(alpha = pulseAlpha)),
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "正在加载章节排版…",
+                        text = if (isLoadingCurrentOnlineChapter) "正在加载章节正文…" else "正在加载章节排版…",
                         fontSize = 12.sp,
-                        color = palette.secondaryText.copy(alpha = pulseAlpha),
+                        color = palette.secondaryText.copy(alpha = 0.82f),
                     )
                 }
             } else if (currentOnlineFailure != null) {

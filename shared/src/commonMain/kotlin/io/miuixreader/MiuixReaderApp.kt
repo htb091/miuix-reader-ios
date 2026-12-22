@@ -13,8 +13,10 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,6 +34,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -55,13 +58,16 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
@@ -458,9 +464,9 @@ fun MiuixReaderApp() {
         )
     }
 
-    // Dismiss Folio animated splash smoothly once first frames & local sandbox are ready
+    // Dismiss Folio animated splash smoothly once choreographed reveal & sheen finish
     LaunchedEffect(Unit) {
-        delay(820L)
+        delay(1080L)
         showLaunchSplash = false
     }
 
@@ -2693,8 +2699,12 @@ private fun HyperOsGlassSideRail(
 }
 
 /**
- * Item 5: Folio branded animated launch screen combining the bundled curled-page app mark
- * (`folio_mark.png`) and custom wordmark (`folio_logo.png`) with a smooth HyperOS exit transition.
+ * Redesigned Folio Editorial Launch Splash Screen:
+ * - Zero-flicker color continuity from iOS `LaunchBg`
+ * - Multi-layered silk atmospheric glow + concentric unfurling book-page arcs
+ * - Symmetrically fanning translucent paper leaves framing the curled-page Folio emblem
+ * - Staggered HyperOS choreography: spring emblem bloom -> diagonal glass light sweep ->
+ *   blur-to-sharp Folio wordmark reveal -> expanding hairline rule -> smooth blur-lift exit.
  */
 @Composable
 private fun FolioLaunchSplashOverlay(
@@ -2709,120 +2719,375 @@ private fun FolioLaunchSplashOverlay(
         PlatformBridge.loadBundledResourceBytes("folio_logo", "png")
             ?.let { PlatformBridge.decodeImageBitmap(it) }
     }
-    var entered by remember { mutableStateOf(false) }
+
+    val emblemProgress = remember { Animatable(0f) }
+    val leafUnfurlProgress = remember { Animatable(0f) }
+    val wordmarkProgress = remember { Animatable(0f) }
+    val shimmerProgress = remember { Animatable(-0.45f) }
+    val footerProgress = remember { Animatable(0f) }
+
     LaunchedEffect(Unit) {
-        entered = true
+        launch {
+            emblemProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 250f),
+            )
+        }
+        launch {
+            delay(60L)
+            leafUnfurlProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(560, easing = HyperOsMotion.EaseOutQuint),
+            )
+        }
+        launch {
+            delay(130L)
+            wordmarkProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(460, easing = HyperOsMotion.EaseOutQuint),
+            )
+        }
+        launch {
+            delay(230L)
+            shimmerProgress.animateTo(
+                targetValue = 1.45f,
+                animationSpec = tween(580, easing = HyperOsMotion.EaseOutQuint),
+            )
+        }
+        launch {
+            delay(250L)
+            footerProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(420, easing = HyperOsMotion.EaseOutQuint),
+            )
+        }
     }
-    val contentScale by animateFloatAsState(
-        targetValue = if (entered) 1f else 0.90f,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 240f),
-        label = "folioSplashScale",
-    )
-    val contentAlpha by animateFloatAsState(
-        targetValue = if (entered) 1f else 0f,
-        animationSpec = tween(360, easing = HyperOsMotion.EaseOutQuint),
-        label = "folioSplashAlpha",
-    )
-    val exitBlurPx by animateFloatAsState(
-        targetValue = if (visible) 0f else 18f,
-        animationSpec = tween(380, easing = HyperOsMotion.EaseOutQuint),
-        label = "folioSplashExitBlur",
+
+    val exitProgress by animateFloatAsState(
+        targetValue = if (visible) 0f else 1f,
+        animationSpec = tween(460, easing = HyperOsMotion.EaseOutQuint),
+        label = "folioSplashExitProgress",
     )
 
     AnimatedVisibility(
         visible = visible,
-        exit = fadeOut(tween(420, easing = HyperOsMotion.EaseOutQuint)) +
-            scaleOut(tween(420, easing = HyperOsMotion.EaseOutQuint), targetScale = 1.06f),
+        exit = fadeOut(tween(460, easing = HyperOsMotion.EaseOutQuint)),
     ) {
+        val density = LocalDensity.current
+        // First-frame exact match to LaunchBg.colorset (#F6F9FF light / #121724 dark)
         val bgTop = if (isDark) Color(0xFF121724) else Color(0xFFF6F9FF)
-        val bgBottom = if (isDark) Color(0xFF0C101A) else Color(0xFFEAF1FF)
-        val haloColor = if (isDark) Color(0xFF6B9AF2).copy(alpha = 0.22f) else Color(0xFF7CA7F5).copy(alpha = 0.24f)
+        val bgMid = if (isDark) Color(0xFF0E1320) else Color(0xFFF1F6FF)
+        val bgBottom = if (isDark) Color(0xFF0A0E18) else Color(0xFFE7F0FF)
+        val accentBlue = if (isDark) Color(0xFF74A2FA) else Color(0xFF5D8CEB)
+        val accentSky = if (isDark) Color(0xFF4774D4) else Color(0xFF9AC0FF)
+        val pageCardBg = if (isDark) Color(0xFF1C253A) else Color(0xFFFFFFFF)
+        val pageCardStroke = if (isDark) Color(0xFF8BB4FF).copy(alpha = 0.22f) else Color(0xFF6B99EA).copy(alpha = 0.20f)
+        val subtitleColor = if (isDark) Color(0xFFABC0E6).copy(alpha = 0.78f) else Color(0xFF536E9E).copy(alpha = 0.80f)
+        val footerColor = if (isDark) Color(0xFF889FC8).copy(alpha = 0.48f) else Color(0xFF6C84B2).copy(alpha = 0.56f)
 
-        Box(
-            contentAlignment = Alignment.Center,
+        val emblemP = emblemProgress.value
+        val leafP = leafUnfurlProgress.value
+        val wordP = wordmarkProgress.value
+        val shimmerP = shimmerProgress.value
+        val footP = footerProgress.value
+
+        val exitBlurPx = exitProgress * 16f
+        val exitLiftPx = with(density) { (-14f * exitProgress).dp.toPx() }
+        val exitScale = lerp(1f, 1.055f, exitProgress)
+
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
+                .background(Brush.verticalGradient(listOf(bgTop, bgMid, bgBottom)))
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {
                             awaitPointerEvent().changes.forEach { it.consume() }
                         }
                     }
-                }
-                .graphicsLayer {
-                    if (exitBlurPx > 0.5f) {
-                        renderEffect = BlurEffect(exitBlurPx, exitBlurPx, TileMode.Clamp)
-                    }
                 },
         ) {
-            // Subtle ambient radial halo behind the Folio mark
-            Box(
-                modifier = Modifier
-                    .size(220.dp)
-                    .background(
-                        Brush.radialGradient(
-                            0.0f to haloColor,
-                            0.65f to haloColor.copy(alpha = 0.06f),
-                            1.0f to Color.Transparent,
-                        ),
-                    ),
-            )
+            val isCompactHeight = maxHeight < 460.dp
 
+            // Layer 1: Atmospheric radial glows + architectural expanding page-turn hairline arcs
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = size.width * 0.5f
+                val cy = size.height * (if (isCompactHeight) 0.46f else 0.44f)
+                val minDim = size.minDimension
+
+                // Primary soft periwinkle halo blooming behind the Folio mark
+                val glowRadius = minDim * lerp(0.36f, 0.58f, leafP)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        0.0f to accentBlue.copy(alpha = (if (isDark) 0.24f else 0.20f) * leafP),
+                        0.52f to accentSky.copy(alpha = (if (isDark) 0.08f else 0.09f) * leafP),
+                        1.0f to Color.Transparent,
+                        center = Offset(cx, cy),
+                        radius = glowRadius.coerceAtLeast(1f),
+                    ),
+                    radius = glowRadius,
+                    center = Offset(cx, cy),
+                )
+
+                // Secondary subtle lower-right cool reflection
+                val secondaryCenter = Offset(size.width * 0.82f, size.height * 0.84f)
+                val secondaryRadius = minDim * 0.48f
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        0.0f to accentSky.copy(alpha = (if (isDark) 0.12f else 0.14f) * footP),
+                        1.0f to Color.Transparent,
+                        center = secondaryCenter,
+                        radius = secondaryRadius.coerceAtLeast(1f),
+                    ),
+                    radius = secondaryRadius,
+                    center = secondaryCenter,
+                )
+
+                // Concentric editorial book-page hairline arcs gently sweeping open
+                val arcRadii = floatArrayOf(72.dp.toPx(), 108.dp.toPx(), 148.dp.toPx())
+                val arcAlphas = floatArrayOf(0.20f, 0.12f, 0.065f)
+                val strokePx = 1.dp.toPx()
+                arcRadii.forEachIndexed { idx, baseR ->
+                    val r = baseR * lerp(0.86f, 1.0f, leafP)
+                    val sweep = lerp(120f, 250f, leafP)
+                    val startAngle = -215f + idx * 14f
+                    drawArc(
+                        color = accentBlue.copy(alpha = arcAlphas[idx] * leafP),
+                        startAngle = startAngle,
+                        sweepAngle = sweep,
+                        useCenter = false,
+                        topLeft = Offset(cx - r, cy - r),
+                        size = Size(r * 2f, r * 2f),
+                        style = Stroke(width = strokePx, cap = StrokeCap.Round),
+                    )
+                }
+            }
+
+            // Layer 2: Choreographed Centerpiece (Fanning Pages + Curled-Page Emblem + Folio Wordmark)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
-                modifier = Modifier.graphicsLayer {
-                    scaleX = contentScale
-                    scaleY = contentScale
-                    alpha = contentAlpha
-                },
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(bottom = if (isCompactHeight) 0.dp else 28.dp)
+                    .graphicsLayer {
+                        translationY = exitLiftPx
+                        scaleX = exitScale
+                        scaleY = exitScale
+                        if (exitBlurPx > 0.5f) {
+                            renderEffect = BlurEffect(exitBlurPx, exitBlurPx, TileMode.Clamp)
+                        }
+                    },
             ) {
-                if (markBitmap != null) {
-                    Image(
-                        bitmap = markBitmap,
-                        contentDescription = "Folio",
-                        contentScale = ContentScale.Fit,
+                val emblemSize = if (isCompactHeight) 72.dp else 86.dp
+                val emblemCorner = if (isCompactHeight) 19.dp else 23.dp
+                val emblemScale = lerp(0.84f, 1f, emblemP)
+                val emblemLiftPx = with(density) { (16f * (1f - emblemP)).dp.toPx() }
+                val emblemAlpha = lerp(0.25f, 1f, emblemP.coerceIn(0f, 1f))
+
+                // Emblem Stage with fanning translucent paper leaves behind the curled-page icon
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(width = emblemSize + 44.dp, height = emblemSize + 18.dp)
+                        .graphicsLayer {
+                            translationY = emblemLiftPx
+                            scaleX = emblemScale
+                            scaleY = emblemScale
+                            alpha = emblemAlpha
+                        },
+                ) {
+                    val leafW = emblemSize * 0.78f
+                    val leafH = emblemSize * 0.90f
+                    val leafShape = RoundedCornerShape(16.dp)
+                    val fanShiftPx = with(density) { (15f * leafP).dp.toPx() }
+                    val fanAngle = 11f * leafP
+
+                    // Left unfurling paper leaf
+                    Box(
                         modifier = Modifier
-                            .size(92.dp)
+                            .size(width = leafW, height = leafH)
+                            .graphicsLayer {
+                                translationX = -fanShiftPx
+                                translationY = 3.dp.toPx()
+                                rotationZ = -fanAngle
+                                alpha = (if (isDark) 0.62f else 0.78f) * leafP
+                            }
+                            .clip(leafShape)
+                            .background(pageCardBg.copy(alpha = if (isDark) 0.75f else 0.90f))
+                            .border(0.8.dp, pageCardStroke, leafShape),
+                    )
+
+                    // Right unfurling paper leaf
+                    Box(
+                        modifier = Modifier
+                            .size(width = leafW, height = leafH)
+                            .graphicsLayer {
+                                translationX = fanShiftPx
+                                translationY = 3.dp.toPx()
+                                rotationZ = fanAngle
+                                alpha = (if (isDark) 0.62f else 0.78f) * leafP
+                            }
+                            .clip(leafShape)
+                            .background(pageCardBg.copy(alpha = if (isDark) 0.75f else 0.90f))
+                            .border(0.8.dp, pageCardStroke, leafShape),
+                    )
+
+                    // Hero Folio Curled-Page Squircle Icon + Silk Diagonal Sheen
+                    val iconShape = RoundedCornerShape(emblemCorner)
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(emblemSize)
                             .shadow(
-                                elevation = 18.dp,
-                                shape = RoundedCornerShape(24.dp),
-                                ambientColor = Color(0xFF5D8CE6).copy(alpha = 0.35f),
-                                spotColor = Color(0xFF5D8CE6).copy(alpha = 0.35f),
+                                elevation = if (isDark) 20.dp else 18.dp,
+                                shape = iconShape,
+                                ambientColor = accentBlue.copy(alpha = if (isDark) 0.45f else 0.34f),
+                                spotColor = accentBlue.copy(alpha = if (isDark) 0.45f else 0.34f),
                             )
-                            .clip(RoundedCornerShape(24.dp)),
-                    )
+                            .clip(iconShape)
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(Color(0xFF9DC0E9), Color(0xFF7CA4E6)),
+                                ),
+                            )
+                            .drawWithContent {
+                                drawContent()
+                                // Silky diagonal specular sweep gliding across the icon surface
+                                val sweepCenterX = size.width * shimmerP
+                                val band = size.width * 0.46f
+                                drawRect(
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            Color.White.copy(alpha = if (isDark) 0.24f else 0.36f),
+                                            Color.Transparent,
+                                        ),
+                                        start = Offset(sweepCenterX - band, 0f),
+                                        end = Offset(sweepCenterX + band, size.height),
+                                    ),
+                                )
+                            }
+                            .border(
+                                width = 0.9.dp,
+                                brush = Brush.linearGradient(
+                                    listOf(
+                                        Color.White.copy(alpha = if (isDark) 0.36f else 0.72f),
+                                        Color.White.copy(alpha = 0.06f),
+                                    ),
+                                ),
+                                shape = iconShape,
+                            ),
+                    ) {
+                        if (markBitmap != null) {
+                            Image(
+                                bitmap = markBitmap,
+                                contentDescription = "Folio",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = 1.03f
+                                        scaleY = 1.03f
+                                    },
+                            )
+                        }
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(22.dp))
+                Spacer(modifier = Modifier.height(if (isCompactHeight) 14.dp else 22.dp))
 
-                if (logoBitmap != null) {
-                    Image(
-                        bitmap = logoBitmap,
-                        contentDescription = "Folio",
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .width(156.dp)
-                            .height(54.dp),
-                    )
-                } else {
-                    Text(
-                        text = "Folio",
-                        fontSize = 36.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF6B99EA),
-                    )
+                // Staggered Wordmark Reveal (rises into sharp focus)
+                val wordBlurPx = (1f - wordP).coerceIn(0f, 1f) * 6f
+                val wordLiftPx = with(density) { (12f * (1f - wordP)).dp.toPx() }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.graphicsLayer {
+                        translationY = wordLiftPx
+                        alpha = wordP.coerceIn(0f, 1f)
+                        if (wordBlurPx > 0.4f) {
+                            renderEffect = BlurEffect(wordBlurPx, wordBlurPx, TileMode.Clamp)
+                        }
+                    },
+                ) {
+                    if (logoBitmap != null) {
+                        Image(
+                            bitmap = logoBitmap,
+                            contentDescription = "Folio",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .width(if (isCompactHeight) 128.dp else 148.dp)
+                                .height(if (isCompactHeight) 44.dp else 50.dp),
+                        )
+                    } else {
+                        Text(
+                            text = "Folio",
+                            fontSize = 36.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = accentBlue,
+                        )
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(if (isCompactHeight) 8.dp else 12.dp))
+
+                // Expanding minimalist editorial accent bar
+                Box(
+                    modifier = Modifier
+                        .width((26f * footP).coerceAtLeast(1f).dp)
+                        .height(2.dp)
+                        .clip(CircleShape)
+                        .background(accentBlue.copy(alpha = 0.55f * footP)),
+                )
+
+                Spacer(modifier = Modifier.height(if (isCompactHeight) 8.dp else 12.dp))
 
                 Text(
                     text = "轻盈阅读 · 自由书架",
                     fontSize = 12.sp,
-                    letterSpacing = 2.sp,
-                    color = if (isDark) Color(0xFF9EB4DC).copy(alpha = 0.72f) else Color(0xFF5B76A8).copy(alpha = 0.75f),
+                    fontWeight = FontWeight.Medium,
+                    letterSpacing = 2.6.sp,
+                    color = subtitleColor,
+                    modifier = Modifier.graphicsLayer {
+                        translationY = with(density) { (6f * (1f - footP)).dp.toPx() }
+                        alpha = footP.coerceIn(0f, 1f)
+                    },
                 )
+            }
+
+            // Layer 3: Minimal Bottom Brand Anchor (portrait / spacious viewports)
+            if (!isCompactHeight) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(bottom = 20.dp)
+                        .graphicsLayer {
+                            alpha = (footP * (1f - exitProgress)).coerceIn(0f, 1f)
+                        },
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(accentBlue.copy(alpha = 0.55f)),
+                    )
+                    Text(
+                        text = "FOLIO · 阅见自由",
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 2.4.sp,
+                        color = footerColor,
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(accentBlue.copy(alpha = 0.55f)),
+                    )
+                }
             }
         }
     }
